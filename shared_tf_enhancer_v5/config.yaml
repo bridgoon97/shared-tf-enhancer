@@ -1,0 +1,16 @@
+# 推荐训练一版：约104K参数。只约束总内存，FLOPs只记录。
+num_mics: 2                  # ch0=参考麦，ch1=VPU
+reference_mic: 0
+dim: 32
+hidden_dim: 32
+freq_rank: 160               # 此处已是扩张维度，不再是低秩瓶颈
+channel_hidden: 32
+pattern: AB                  # 两个独立块，同构但不共享权重；增加容量不增加深度
+residual_scale: 0.5
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+max_flops_per_second: null   # 明确取消1G筛选门槛
+max_memory_bytes: 1000000
+instruction_task_reserve_bytes: 393216
+other_runtime_reserve_bytes: 131072

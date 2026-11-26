@@ -1,0 +1,5 @@
+torch>=2.6,<3
+PyYAML>=6,<7
+numpy>=1.26
+onnx>=1.16
+onnxruntime>=1.18

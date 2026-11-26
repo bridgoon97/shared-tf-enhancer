@@ -1,0 +1,36 @@
+# 唯一推荐训练版本：兼顾效果与硬件开销，不是全 INT8 部署完成版。
+selection:
+  preset: balanced
+  experiment: alternating
+defaults:
+  num_mics: 3
+  input_freqs: 256
+  num_freqs: 128
+  erb_enabled: true
+  erb_low_bins: 64
+  sample_rate: 16000
+  n_fft: 512
+  reference_mic: 0
+  dim: 64
+  hidden_dim: 64
+  freq_rank: 32
+  channel_expansion: 2
+  local_kernel: 3
+  encoder_kernel_freq: 3
+  encoder_kernel_time: 3
+  decoder_kernel_freq: 3
+  decoder_kernel_time: 3
+  pattern: ABAB
+  temporal_cell: gru
+  temporal_backend: native     # GPU 训练用 native；basic 权重格式兼容
+  output_mode: residual
+  residual_scale: 0.5          # 共享块的残差分支采用保守固定缩放
+  norm_eps: 0.00001
+presets:
+  balanced: {dim: 64, hidden_dim: 64, freq_rank: 32}
+experiments:
+  single: {pattern: A}
+  shared: {pattern: AAAA}
+  alternating: {pattern: ABAB}
+  unshared: {pattern: ABCD}
+overrides: {}

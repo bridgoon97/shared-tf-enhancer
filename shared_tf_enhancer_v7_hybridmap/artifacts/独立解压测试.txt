@@ -1,0 +1,24 @@
+test_block_gru_step_equals_cudnn_gru (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_block_gru_step_equals_cudnn_gru)
+Block.frame() 手展开的 GRU 门必须逐步等于 nn.GRU。 ... ok
+test_erb_encode_single_implementation (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_erb_encode_single_implementation)
+部署适配器必须复用 erb.encode，不得自带一份 ERB 压缩。 ... ok
+test_frame_and_sequence_gradients (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_frame_and_sequence_gradients) ... ok
+test_sharing_and_state_effect (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_sharing_and_state_effect) ... ok
+test_single_state_tensor_interface (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_single_state_tensor_interface)
+状态是单一张量：部署图 2 入 2 出，每帧 4 次 DMA。 ... ok
+test_streaming_frame_adapter_and_causality (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_streaming_frame_adapter_and_causality) ... ok
+test_train_backward_and_fold (shared_tf_enhancer_v7_hybridmap.test_model.Tests.test_train_backward_and_fold) ... ok
+test_delivered_graph_and_resource_report (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_delivered_graph_and_resource_report) ... ok
+test_high_output_keeps_reference_multiplication (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_high_output_keeps_reference_multiplication) ... ok
+test_loss_padding_matches_independent_utterances (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_loss_padding_matches_independent_utterances) ... ok
+test_loss_zero_identity_and_silence (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_loss_zero_identity_and_silence) ... ok
+test_phase_error_and_reconstruction_update (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_phase_error_and_reconstruction_update) ... ok
+test_training_step_rejects_bn_padding (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_training_step_rejects_bn_padding) ... ok
+test_training_step_updates_low_mapping_head (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_training_step_updates_low_mapping_head) ... ok
+test_zero_prediction_receives_reconstruction_gradient (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_zero_prediction_receives_reconstruction_gradient) ... ok
+test_zero_reference_can_have_low_output (shared_tf_enhancer_v7_hybridmap.test_mapping.MappingTests.test_zero_reference_can_have_low_output) ... ok
+
+----------------------------------------------------------------------
+Ran 16 tests in 1.127s
+
+OK

@@ -1,0 +1,50 @@
+{
+  "权重来源": "随机初始化，仅验证结构与数值",
+  "配置": {
+    "num_mics": 2,
+    "reference_mic": 0,
+    "num_freqs": 152,
+    "low_bins": 128,
+    "high_bands": 24,
+    "mask_floor": 0.05,
+    "low_mask_ceiling": 2.0,
+    "high_mask_ceiling": 1.0,
+    "initial_gain": 0.95,
+    "dim": 32,
+    "hidden_dim": 32,
+    "freq_rank": 16,
+    "channel_hidden": 32,
+    "pattern": "AA",
+    "residual_scale": 0.5,
+    "sample_rate": 16000,
+    "hop_length": 160,
+    "norm_eps": 1e-05,
+    "max_flops_per_second": 1000000000,
+    "max_memory_bytes": 1000000,
+    "instruction_task_reserve_bytes": 393216,
+    "other_runtime_reserve_bytes": 131072
+  },
+  "ONNX节点数": 188,
+  "输入": {
+    "spec_frame": [
+      1,
+      4,
+      256,
+      1
+    ],
+    "h0": [
+      1,
+      32,
+      152,
+      1
+    ],
+    "h1": [
+      1,
+      32,
+      152,
+      1
+    ]
+  },
+  "输出最大绝对误差": 1.0728836059570312e-06,
+  "验证": "7 帧连续状态反馈对比原生 GRU 整段前向通过；没有动态 shape"
+}

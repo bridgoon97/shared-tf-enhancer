@@ -1,0 +1,47 @@
+# 所有模型配置集中于此。优先级见 README；未识别的模型参数会报错。
+selection:
+  preset: small
+  experiment: alternating
+
+defaults:
+  num_mics: 3                 # 2 或 3；修改后需要重新构建/训练输入层
+  input_freqs: 256            # 512 点 FFT，丢 DC，保留 bin 1..256
+  num_freqs: 128              # 网络内部 ERB 频点数
+  erb_enabled: true
+  erb_low_bins: 64            # bin 1..64，即 31.25..2000 Hz，保持不变
+  sample_rate: 16000
+  n_fft: 512
+  reference_mic: 0            # 相对于输入麦通道顺序
+  dim: 32
+  hidden_dim: 32
+  freq_rank: 16
+  channel_expansion: 2
+  local_kernel: 3             # 0: 纯频率 MLP；3/5: 增加局部频率卷积
+  encoder_kernel_freq: 3      # 频率对称补零，stride=1
+  encoder_kernel_time: 3      # 当前帧 + 两帧历史，不读取未来
+  decoder_kernel_freq: 3
+  decoder_kernel_time: 3      # Decoder 也使用因果 Conv2d，无下采样/转置卷积
+  pattern: ABAB              # 自定义任意大写字母序列，如 AAAAAA / ABCABC
+  temporal_cell: gru         # gru / lstm；仅时间轴递归
+  temporal_backend: basic    # basic: 展开门计算；native: PyTorch 原生 RNN
+  output_mode: residual      # residual: 参考麦谱 + 预测修正；mapping: 直接预测谱
+  residual_scale: 1.0        # 每个内部残差分支的固定缩放系数
+  norm_eps: 0.00001
+
+# 名称对应宽度，不锁定参数量；共享模式、麦数、cell 等都会改变实际参数量。
+presets:
+  tiny:   {dim: 24, hidden_dim: 24, freq_rank: 16}
+  small:  {dim: 32, hidden_dim: 32, freq_rank: 16}
+  base:   {dim: 48, hidden_dim: 48, freq_rank: 24}
+  medium: {dim: 64, hidden_dim: 64, freq_rank: 32}
+  large:  {dim: 96, hidden_dim: 96, freq_rank: 48}
+  xlarge: {dim: 128, hidden_dim: 128, freq_rank: 64}
+
+experiments:
+  single:      {pattern: A}
+  shared:      {pattern: AAAA}
+  alternating: {pattern: ABAB}
+  unshared:    {pattern: ABCD}
+
+# 最后覆盖以上配置。修改共享深度/网络宽度等可直接写在这里。
+overrides: {}

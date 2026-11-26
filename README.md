@@ -1,0 +1,53 @@
+# Shared TF Enhancer (V1–V8)
+
+面向端侧 NPU（单核、静态 shape、16 kHz / 10 ms 帧移）的共享时频语音增强网络演进仓库，包含各版本模型实现、流式单帧 ONNX 导出、静态资源审计、谐波混合与判别器训练损失，以及配套实验任务规格。
+
+## 版本总览
+
+| 目录 | 架构定位 | 折叠参数量 | 规划总内存 (INT8口径) | FLOPs/s (100 fps) | 节点数 | 备注 |
+|---|---|---:|---:|---:|---:|---|
+| `shared_tf_enhancer/` | V1/V2 初版 ERB128 共享时频主干 | — | — | — | — | 早期探索基线 |
+| `shared_tf_enhancer_v3/` | V3 Balanced（含 BN 折叠） | — | — | — | — | 均衡主干演进 |
+| `shared_tf_enhancer_v4/` | V4 1M 内存 / 1G 算力预算版 | — | — | — | — | 首次单帧 ONNX 与审计闭环 |
+| `shared_tf_enhancer_v5/` | V5 104K 内存预算版 | — | — | — | — | 轻量化主干 |
+| `shared_tf_enhancer_v5_mask/` | V5 掩码版（ERB144 / U2 ERB152） | — | — | — | — | 频带扩展对照 |
+| `shared_tf_enhancer_v6_linmask/` | V6 线性无界乘性掩码（ABCD 四块） | 286,403 | 0.91 MB | 4.07 G | 223 | 低频线性复数掩码 + 高频 32 带实掩码 |
+| `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 186 | 新增 `HarmonicHybridLoss`（含零点梯度解劫持）与 `HarmonicGANLoss` |
+| `shared_tf_enhancer_v8_convglobal/` | **V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头）** | **1,119,107** | **1.82 MB** | **5.25 G** | **232** | 零 `seq_len>1` GRU，零新增门控，状态保持 `80.0 KiB` 不变 |
+
+> 注：表中内存与 FLOPs 来自各版本 `resource_audit.py` 的静态审计（固定 `B=1/T=1`、FP16 激活、INT8 滤波器、DSP 持有状态），不替代芯片编译器实测。
+
+## 实验规格目录（`specs/`）
+
+- `V6-L1_帧间近零降噪的预算结构规格.md`
+- `V7-Loss-S1_阶段1谐波混合损失接入与训练.md`
+- `V7-Loss-S2_阶段2判别器微调与止损验证.md`
+- `V7-Loss-S2G_闸门检查与阶段2启动联动.md`
+- `V7-Loss-S1R_新数据管线70k从零重训与压噪损失定版.md`
+- `V7-Loss-S1R2_零点梯度解劫持与高频辅音恢复探针.md`
+- `V7-Loss-S1B_n36管线极简基线损失70k控制变量对照.md`
+- `V7-Loss-S1R2-70k_n36管线解劫持与护辅音70k从零重训.md`
+- `V8-ConvGlobal-S1B_1.8M大容量方案B与V7极简基线70k对照.md`
+
+## 快速验证
+
+```bash
+# 验证 V7（34 项单测）
+python -m unittest \
+  shared_tf_enhancer_v7_hybridmap.test_model \
+  shared_tf_enhancer_v7_hybridmap.test_mapping \
+  shared_tf_enhancer_v7_hybridmap.test_losses -v
+
+# 验证 V8 方案 B（30 项单测）
+python -m unittest \
+  shared_tf_enhancer_v8_convglobal.test_model \
+  shared_tf_enhancer_v8_convglobal.test_mapping \
+  shared_tf_enhancer_v8_convglobal.test_losses -v
+
+# 导出 V8 单帧 ONNX 与静态资源审计
+python -m shared_tf_enhancer_v8_convglobal.export_onnx
+```
+
+## 数据与边界声明
+
+本仓库仅包含模型结构、损失实现、合成 CPU 单元测试、随机初始化单帧 ONNX 与脱敏实验规格，不含任何训练数据、音频样本、已训练权重或私有凭据。

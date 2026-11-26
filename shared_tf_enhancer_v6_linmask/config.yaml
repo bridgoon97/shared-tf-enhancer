@@ -1,0 +1,52 @@
+# 单次训练推荐配置。部署只使用固定 B=1、T=1，不使用整秒动态图。
+num_freqs: 160               # = low_bins + high_bands，且须为 16 的倍数：
+                             # freq 支路做 transpose，num_freqs 在那里是【通道轴】，
+                             # 不对齐就会被填充（F=152 曾被白付成 160）。
+low_bins: 128                # 0-4000 Hz 全分辨率直通（bin 1..128，边界恰好 4000 Hz）
+high_bands: 32               # 4-8k 的 128 个 bin 压成 32 个 ERB 带（128+32=160 对齐）
+# 线性掩码：两个头的输出直接作掩码，没有 sigmoid、没有 mask_floor、没有上界。
+# initial_gain 只是 decoder bias 给的初始工作点（偏向压制，但不设 0 以避开
+# ell 项的梯度死点）。从 z 到掩码全程线性，无饱和死区；
+# 不提供 clamp 开关：训练图与部署图是同一个函数。
+initial_gain: 0.3
+num_mics: 2                  # ch0 参考麦，ch1 VPU；可配置 3 路，但需重新评估
+reference_mic: 0
+# 容量档（约 153K 参数）。约束是【内存 1 MB】，不是算力 ——
+# 用户 2026-10-29 确认：1 GFLOPs/s 只是按基线模型的粗估，不是硬件上限，
+# 只要数据搬运效率够高 NPU 算得过来。故按「参数/字节」而非「参数/FLOPs」分配。
+# dim 从 16 回到 32：FLOPs 约束解除后不必再把 90% 参数挤进频率 Mixer，
+# GRU 与 channel 支路（时间建模与非线性容量）各回到 6K/4K 每块。
+dim: 32
+hidden_dim: 32               # 不独立放大：状态 ∝ hidden_dim，且 IO 双缓冲再翻倍
+freq_rank: 160               # 满宽：freq 支路是 160->160->160 的两层 MLP
+                             # (中间有 BN+ReLU)，不设瓶颈，不是线性映射
+channel_hidden: 192          # 6x 扩张。不动 hidden_dim：状态虽不占 NPU 预算，
+                             # 但每帧跨 NPU/DSP 的 DMA 流量 ∝ hidden_dim
+pattern: ABCD                # 四次执行，四份独立权重（去重已确认）
+residual_scale: 0.5          # 仅块内残差分支缩放，与输出参数化无关
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+# 内存是硬约束。FLOPs 不是硬件上限（用户 2026-10-29 口径），此处放宽为
+# 观察阈值；真正要盯的是数据搬运，见审计里「重排等输出字节每帧」。
+max_flops_per_second: 6000000000
+max_memory_bytes: 1000000
+# 指令预留 = 用户工具在【本图(220 节点 / 209 task)】上的自底向上估算：
+# INSTR 306.15 KB + task 参数/描述符 5.4 KB = 319,028 B。
+# 历史：peer 原设 393,216(拍脑袋) -> 我误用 152 节点图的 196,342 -> 用户工具
+# 指出按本图应为 306 KB，低估约 122 KB，足以顶穿 1 MB。现按本图实测值。
+instruction_task_reserve_bytes: 319028
+# 置 0：用户工具的 TOTAL_MEM 是自洽的(指令+权重+workspace+task)，
+# 没有「其他运行时」这一项，再叠加 131,072 等于重复计余量。
+other_runtime_reserve_bytes: 0
+
+# ── 部署决策 ───────────────────────────────────────────────────────
+# 已确认：权重走 INT8（后续 QAT）。滤波器 1 B/元素，bias 仍 FP32，
+# 逐通道 dequant 表 8 B/输出通道（打包，不逐表对齐）。
+weight_bytes_per_element: 1
+bias_bytes_per_element: 4
+dequant_bytes_per_output_channel: 8
+# 已确认（用户 2026-10-29）：GRU 状态的输入输出由 DSP 端单独存储调用，
+# 故 8 份状态的持久缓冲（81,920 B）不计入 NPU 的 1 MB；
+# 计算期的工作副本已包含在活跃张量峰值里。数据 IO(spec/enh, 16,384 B)仍计入。
+state_storage: dsp_owned

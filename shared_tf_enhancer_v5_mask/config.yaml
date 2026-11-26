@@ -1,0 +1,25 @@
+# 单次训练推荐配置。部署只使用固定 B=1、T=1，不使用整秒动态图。
+num_freqs: 152
+low_bins: 128
+high_bands: 24
+mask_floor: 0.05
+low_mask_ceiling: 2.0
+high_mask_ceiling: 1.0
+initial_gain: 0.95
+num_mics: 2                  # ch0 参考麦，ch1 VPU；可配置 3 路，但需重新评估
+reference_mic: 0
+dim: 32
+hidden_dim: 32
+freq_rank: 16
+channel_hidden: 32           # 不做通道扩张
+pattern: AA                  # 一份块权重执行两次，两份独立 GRU 状态
+residual_scale: 0.5
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+# 硬约束用十进制 MB/GFLOPs；FLOPs 按一次 MAC=2 FLOPs。
+max_flops_per_second: 1000000000
+max_memory_bytes: 1000000
+# 以下是预留额度，不是芯片实测。需用供应商报告替换。
+instruction_task_reserve_bytes: 393216
+other_runtime_reserve_bytes: 131072

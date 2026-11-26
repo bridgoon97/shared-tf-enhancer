@@ -1,0 +1,19 @@
+test_frame_and_sequence_gradients (shared_tf_enhancer_v5_mask.test_model.Tests.test_frame_and_sequence_gradients) ... ok
+test_sharing_and_state_effect (shared_tf_enhancer_v5_mask.test_model.Tests.test_sharing_and_state_effect) ... ok
+test_streaming_frame_adapter_and_causality (shared_tf_enhancer_v5_mask.test_model.Tests.test_streaming_frame_adapter_and_causality) ... ok
+test_train_backward_and_fold (shared_tf_enhancer_v5_mask.test_model.Tests.test_train_backward_and_fold) ... ok
+test_erb_geometry (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_erb_geometry) ... ok
+test_extreme_logits_and_floor (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_extreme_logits_and_floor) ... ok
+test_high_sigmoid_before_interpolation (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_high_sigmoid_before_interpolation) ... ok
+test_low_amplification_and_initial_gain_both_bands (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_low_amplification_and_initial_gain_both_bands) ... ok
+test_low_full_phase_and_magnitude (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_low_full_phase_and_magnitude) ... ok
+test_mask_bounds_and_no_additive_bypass (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_mask_bounds_and_no_additive_bypass) ... ok
+test_random_phase_high_suppression (shared_tf_enhancer_v5_mask.test_mask.MaskTests.test_random_phase_high_suppression) ... ok
+test_conv_arithmetic_and_budget_rejection (shared_tf_enhancer_v5_mask.test_budget.BudgetTests.test_conv_arithmetic_and_budget_rejection) ... ok
+test_delivered_static_graph (shared_tf_enhancer_v5_mask.test_budget.BudgetTests.test_delivered_static_graph) ... ok
+test_reciprocal_budget_rule (shared_tf_enhancer_v5_mask.test_budget.BudgetTests.test_reciprocal_budget_rule) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.975s
+
+OK
