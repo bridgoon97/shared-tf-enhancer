@@ -1,0 +1,53 @@
+# V9 TriMic：3 路联合输入 `[FF, FB, VPU]` + `4–8 kHz` 双麦复数融合 + FF 门控损失
+
+## 设计目标与改动范围
+
+本包独立于 V8（`shared_tf_enhancer_v8_convglobal`）。V7 与 V8 文件保持原样。
+
+本版面向真实佩戴下 `FF` 与 `FB` 不存在全局最优通道的问题，在 `2.0 MB` 内存与 `6.0 G/s` 算力预算内完成三项核心升级：
+
+- **3 路联合复谱输入**：输入固定为 `[FF, FB, VPU]`（`num_mics=3`，通道序 `0=FF, 1=FB, 2=VPU`）。首层卷积扩为 `6→32`。
+- **`4–8 kHz` 双麦复数加权融合头**：升级为 `dual_complex` 模式，`high_head` 输出 4 通道 ERB 复数权重。通过纯 4D 实数乘加实现双麦复融合，同时保留 `single_real` 消融模式。
+- **面向 `S_FF` 监督的解耦损失与堵孔开关**：
+  - `losses.py` 新增 FF 输入信噪比软门控，按 $g_{\text{FF}}$ 门控绝对复谱与 GD。同时拆分独立 IF 权重，并新增 STFT 自一致性与 CMVN log-Mel。
+  - `augment.py` 提供三档单麦脏污堵孔增强（第 1 步 `blockage_prob=0.0`，第 2 步 `0.08`）。另附反事实探针 `run_counterfactual_probe`。
+- **保持不变的部署边界**：单张量状态 `[B, 128, 160, 1]`（`80.0 KiB`，DSP 持有）、零新增 GRU、零新增 Sigmoid/Tanh 门控。
+
+## 实测资源审计对照（同口径 `resource_audit.py`）
+
+> 以下为固定 `B=1/T=1`、FP16 激活、INT8 滤波器（`1 B/元素`）、FP32 bias、DSP 持有状态口径下的静态审计结果，不替代芯片编译器实测。
+
+| 指标 | V8 ConvGlobal（2 路） | V9 TriMic（3 路双麦复融合） | 变化 |
+|---|---:|---:|---:|
+| 可训练参数量 | 1,136,387 | **1,136,870** | +483 |
+| BN 折叠后参数量 | 1,119,107 | **1,119,590** | +483 |
+| 权重常量对齐字节（INT8） | 1,297,408 B | **1,303,552 B** | +6.0 KB |
+| 活跃张量峰值字节 | 182,272 B | **190,464 B** | +8.0 KB |
+| 状态持久缓冲（DSP 持有） | 81,920 B | **81,920 B** | **+0 B** |
+| 规划总内存字节 | 1,815,092 B（1.82 MB） | **1,829,428 B（1.83 MB）** | 距 2.0 MB 剩 171 KB |
+| FLOPs 每秒音频（100 fps） | 5.25 G | **5.25 G** | 距 6.0 G 剩 0.75 G |
+| ONNX 算子节点数 | 232 | **262** | +30（零新增门控） |
+| 门控非线性（Sigmoid / Tanh） | 8 / 4 | **8 / 4** | **+0 / +0** |
+| 31 帧连续状态导出最大误差 | 1.19e-7 | **6.56e-7** | 严格流式等价 |
+
+## 快速运行与测试
+
+```bash
+# 导出单帧 ONNX 并运行静态资源审计
+python -m shared_tf_enhancer_v9_trimic.export_onnx
+
+# 运行全套单元测试（模型、双麦高频融合、损失与堵孔增强）
+python -m unittest \
+  shared_tf_enhancer_v9_trimic.test_model \
+  shared_tf_enhancer_v9_trimic.test_mapping \
+  shared_tf_enhancer_v9_trimic.test_losses \
+  shared_tf_enhancer_v9_trimic.test_augment -v
+```
+
+## Checkpoint 契约
+
+导出训练权重时传入 `--checkpoint`，checkpoint 须包含三个字段：
+
+- `architecture`：字符串 `"V9TriMic"`。
+- `config`：`dataclasses.asdict(model.config)`。
+- `model`：未折叠模型的 `state_dict()`。

@@ -1,4 +1,4 @@
-# Shared TF Enhancer (V1–V8)
+# Shared TF Enhancer (V1–V9)
 
 面向端侧 NPU（单核、静态 shape、16 kHz / 10 ms 帧移）的共享时频语音增强网络演进仓库，包含各版本模型实现、流式单帧 ONNX 导出、静态资源审计、谐波混合与判别器训练损失，以及配套实验任务规格。
 
@@ -13,7 +13,8 @@
 | `shared_tf_enhancer_v5_mask/` | V5 掩码版（ERB144 / U2 ERB152） | — | — | — | — | 频带扩展对照 |
 | `shared_tf_enhancer_v6_linmask/` | V6 线性无界乘性掩码（ABCD 四块） | 286,403 | 0.91 MB | 4.07 G | 223 | 低频线性复数掩码 + 高频 32 带实掩码 |
 | `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 186 | 新增 `HarmonicHybridLoss`（含零点梯度解劫持）与 `HarmonicGANLoss` |
-| `shared_tf_enhancer_v8_convglobal/` | **V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头）** | **1,119,107** | **1.82 MB** | **5.25 G** | **232** | 零 `seq_len>1` GRU，零新增门控，状态保持 `80.0 KiB` 不变 |
+| `shared_tf_enhancer_v8_convglobal/` | V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头） | 1,119,107 | 1.82 MB | 5.25 G | 232 | 2 路输入 `[Mic, VPU]`，零 `seq_len>1` GRU，状态 `80.0 KiB` |
+| `shared_tf_enhancer_v9_trimic/` | **V9 TriMic（3 路联合输入 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合）** | **1,119,590** | **1.83 MB** | **5.25 G** | **262** | 新增 FF SNR 门控复谱、独立 IF、STFT 自一致性、CMVN log-Mel 与三档堵孔增强开关；状态保持 `80.0 KiB` 不变 |
 
 > 注：表中内存与 FLOPs 来自各版本 `resource_audit.py` 的静态审计（固定 `B=1/T=1`、FP16 激活、INT8 滤波器、DSP 持有状态），不替代芯片编译器实测。
 
@@ -28,6 +29,8 @@
 - `V7-Loss-S1B_n36管线极简基线损失70k控制变量对照.md`
 - `V7-Loss-S1R2-70k_n36管线解劫持与护辅音70k从零重训.md`
 - `V8-ConvGlobal-S1B_1.8M大容量方案B与V7极简基线70k对照.md`
+- `V9-TriMic-S1_三路联合输入与FF门控损失基线训练.md`
+- `V9-TriMic-S2_脏污堵孔三档增强微调与退化门禁.md`
 
 ## 快速验证
 
@@ -44,8 +47,15 @@ python -m unittest \
   shared_tf_enhancer_v8_convglobal.test_mapping \
   shared_tf_enhancer_v8_convglobal.test_losses -v
 
-# 导出 V8 单帧 ONNX 与静态资源审计
-python -m shared_tf_enhancer_v8_convglobal.export_onnx
+# 验证 V9 TriMic（25 项单测）
+python -m unittest \
+  shared_tf_enhancer_v9_trimic.test_model \
+  shared_tf_enhancer_v9_trimic.test_mapping \
+  shared_tf_enhancer_v9_trimic.test_losses \
+  shared_tf_enhancer_v9_trimic.test_augment -v
+
+# 导出 V9 单帧 ONNX 与静态资源审计
+python -m shared_tf_enhancer_v9_trimic.export_onnx
 ```
 
 ## 数据与边界声明
