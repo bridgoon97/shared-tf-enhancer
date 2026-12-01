@@ -28,9 +28,16 @@
 - `V7-Loss-S1R2_零点梯度解劫持与高频辅音恢复探针.md`
 - `V7-Loss-S1B_n36管线极简基线损失70k控制变量对照.md`
 - `V7-Loss-S1R2-70k_n36管线解劫持与护辅音70k从零重训.md`
+- `V7-CapProbe-S0_容量验证与浅宽ABAB过拟合诊断.md`
 - `V8-ConvGlobal-S1B_1.8M大容量方案B与V7极简基线70k对照.md`
 - `V9-TriMic-S1_三路联合输入与FF门控损失基线训练.md`
 - `V9-TriMic-S2_脏污堵孔三档增强微调与退化门禁.md`
+
+## NPU 编译器微基准探针（`npu_probes/`）
+
+- `npu_probes/onnx/P0–P7`：`8` 张随机初始化单帧静态 ONNX（覆盖 V7 基线、零重训图精简、V8 `1.82M`、2 块浅宽 `Conv` / 零转置 `MatMul` / 纯 Cube 因果卷积、以及 `ABAB`/`AABB` 权重复用宽版）。
+- `npu_probes/静态资源审计对比表.md` 与 `npu_probes/编译部门测试清单.md`：静态算子拆账、A/B 对照矩阵与回填模板。
+- `npu_probes/scripts/export_probes.py`：探针导出、31 帧 ORT 流式校验及 `ShallowTConvEnhancer` / `ShallowMatMulEnhancer` 参考实现。
 
 ## 快速验证
 
