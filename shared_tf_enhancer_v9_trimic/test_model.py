@@ -1,4 +1,4 @@
-"""V9TriMic 数值、训练、因果、双麦高频复融合与单帧部署机制验证。"""
+"""V9TriMic（基于 V7 主干）数值、训练、因果、双麦高频复融合与单帧部署机制验证。"""
 from dataclasses import replace
 import inspect
 import unittest
@@ -17,8 +17,7 @@ class Tests(unittest.TestCase):
         x = torch.randn(2, 3, 2, 256, 5)
         target = torch.randn(2, 2, 256, 5)
         initial_enc = m.encoder.weight.detach().clone()
-        initial_glb = m.global_mixers["1"].mlp[0].weight.detach().clone()
-        initial_lhf = m.low_head.freq_refine[0].weight.detach().clone()
+        initial_low = m.low_head.weight.detach().clone()
         initial_high = m.high_head.weight.detach().clone()
         for _ in range(2):
             opt.zero_grad()
@@ -29,8 +28,7 @@ class Tests(unittest.TestCase):
             )
             opt.step()
         self.assertGreater((initial_enc - m.encoder.weight).abs().max().item(), 0)
-        self.assertGreater((initial_glb - m.global_mixers["1"].mlp[0].weight).abs().max().item(), 0)
-        self.assertGreater((initial_lhf - m.low_head.freq_refine[0].weight).abs().max().item(), 0)
+        self.assertGreater((initial_low - m.low_head.weight).abs().max().item(), 0)
         self.assertGreater((initial_high - m.high_head.weight).abs().max().item(), 0)
         m.eval()
         folded = fold_bn(m)
@@ -42,19 +40,13 @@ class Tests(unittest.TestCase):
 
     def test_streaming_frame_adapter_and_causality(self):
         cases = (
-            (3, "dual_complex", "AA", (1,)),
-            (3, "dual_complex", "ABAB", (1, 3)),
-            (3, "single_real", "AA", (1,)),
-            (2, "single_real", "AA", (1,)),
+            (3, "dual_complex", "AA"),
+            (3, "dual_complex", "ABAB"),
+            (3, "single_real", "AA"),
+            (2, "single_real", "AA"),
         )
-        for mics, mode, pattern, after in cases:
-            cfg = replace(
-                Config(),
-                num_mics=mics,
-                high_fusion_mode=mode,
-                pattern=pattern,
-                global_after_blocks=after,
-            )
+        for mics, mode, pattern in cases:
+            cfg = replace(Config(), num_mics=mics, high_fusion_mode=mode, pattern=pattern)
             m = SharedTFEnhancerV9TriMic(cfg).eval()
             x = torch.randn(1, mics, 2, 256, 7)
             initial = torch.randn_like(m.initial_state())
@@ -101,9 +93,6 @@ class Tests(unittest.TestCase):
             ".time_norm.",
             ".gru.weight_ih_l0",
             ".gru.bias_ih_l0",
-            "global_mixers.",
-            "low_head.freq_refine.",
-            "low_head.local_conv.",
         )
         deployed = dict(framed.model.named_parameters())
         for name, a in native.named_parameters():
@@ -125,19 +114,6 @@ class Tests(unittest.TestCase):
             parts.append(out)
         torch.testing.assert_close(reference, torch.cat(parts, -1), atol=1e-12, rtol=1e-10)
         torch.testing.assert_close(ref_state, state, atol=1e-12, rtol=1e-10)
-
-    def test_global_mixer_cross_frequency_and_zero_state_growth(self):
-        m = SharedTFEnhancerV9TriMic().double().eval()
-        st = m.initial_state(2)
-        self.assertEqual(tuple(st.shape), (2, 128, 160, 1))
-        mixer = fold_bn(m).global_mixers["1"]
-        z = torch.randn(1, 32, 160, 4, dtype=torch.double)
-        z2 = z.clone()
-        z2[:, :, :16, 1] += 5.0
-        o1, o2 = mixer(z), mixer(z2)
-        self.assertGreater((o1[:, :, 80:, 1] - o2[:, :, 80:, 1]).abs().max().item(), 1e-6)
-        torch.testing.assert_close(o1[..., 0], o2[..., 0], atol=0, rtol=0)
-        torch.testing.assert_close(o1[..., 2:], o2[..., 2:], atol=0, rtol=0)
 
     def test_erb_encode_single_implementation(self):
         source = inspect.getsource(FrameExport.forward)

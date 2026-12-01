@@ -20,9 +20,8 @@ def export(config, out_dir, checkpoint=None):
             raise ValueError("checkpoint 必须标记 architecture=V9TriMic")
         cfg_dict = asdict(config)
         ckpt_cfg = dict(ckpt["config"])
-        for key in ("global_after_blocks", "high_mic_indices"):
-            if isinstance(ckpt_cfg.get(key), list):
-                ckpt_cfg[key] = tuple(ckpt_cfg[key])
+        if isinstance(ckpt_cfg.get("high_mic_indices"), list):
+            ckpt_cfg["high_mic_indices"] = tuple(ckpt_cfg["high_mic_indices"])
         if ckpt_cfg != cfg_dict:
             raise ValueError("checkpoint 配置与 YAML 不同，禁止静默加载")
         model.load_state_dict(ckpt["model"], strict=True)

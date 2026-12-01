@@ -1,4 +1,4 @@
-"""V9 TriMic：3路联合输入 [FF, FB, VPU] + 4-8 kHz 双麦复数加权融合。训练整段，部署单帧。"""
+"""V9 TriMic（基于 V7 主干）：3路联合输入 [FF, FB, VPU] + 4-8 kHz 双麦复数加权融合。训练整段，部署单帧。"""
 from dataclasses import dataclass, asdict
 from pathlib import Path
 import argparse
@@ -23,22 +23,15 @@ class Config:
     initial_gain: float = 0.3  # 高频融合头在主参考麦实部的初始增益
     dim: int = 32
     hidden_dim: int = 32
-    freq_rank: int = 224
+    freq_rank: int = 160
     channel_hidden: int = 192
     pattern: str = "ABCD"
-    # 0-based 块索引：默认在 B(1) 与 D(3) 后各插一个纯 Conv 全带联合混合器。
-    global_after_blocks: tuple = (1, 3)
-    global_proj_dim: int = 16
-    global_dim: int = 64
-    global_hidden: int = 128
-    low_head_freq_rank: int = 192
-    low_head_kernel: int = 5
     residual_scale: float = 0.5
     sample_rate: int = 16000
     hop_length: int = 160
     norm_eps: float = 1e-5
     max_flops_per_second: int = 6_000_000_000
-    max_memory_bytes: int = 2_000_000
+    max_memory_bytes: int = 1_000_000
     instruction_task_reserve_bytes: int = 319028
     weight_bytes_per_element: int = 1
     dequant_bytes_per_output_channel: int = 8
@@ -47,8 +40,6 @@ class Config:
     other_runtime_reserve_bytes: int = 0
 
     def __post_init__(self):
-        if isinstance(self.global_after_blocks, list):
-            object.__setattr__(self, "global_after_blocks", tuple(self.global_after_blocks))
         if isinstance(self.high_mic_indices, list):
             object.__setattr__(self, "high_mic_indices", tuple(self.high_mic_indices))
         if self.num_mics not in (2, 3) or not 0 <= self.reference_mic < self.num_mics:
@@ -73,21 +64,12 @@ class Config:
             raise ValueError("num_freqs 必须是 16 的倍数")
         if not 0 < self.initial_gain <= 1:
             raise ValueError("高频 initial_gain 须落在 (0,1]")
-        for name in (
-            "dim", "hidden_dim", "freq_rank", "channel_hidden",
-            "global_proj_dim", "global_dim", "global_hidden", "low_head_freq_rank",
-        ):
+        for name in ("dim", "hidden_dim", "freq_rank", "channel_hidden"):
             value = getattr(self, name)
             if type(value) is not int or value < 16 or value % 16:
                 raise ValueError(f"{name} 必须是正的 16 倍数")
-        if type(self.low_head_kernel) is not int or self.low_head_kernel < 1 or self.low_head_kernel % 2 == 0:
-            raise ValueError("low_head_kernel 必须是正奇数")
         if not self.pattern or any(k not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for k in self.pattern):
             raise ValueError("pattern 必须是非空大写字母串")
-        if any(type(i) is not int or i < 0 or i >= len(self.pattern) for i in self.global_after_blocks):
-            raise ValueError("global_after_blocks 索引越界")
-        if len(set(self.global_after_blocks)) != len(self.global_after_blocks):
-            raise ValueError("global_after_blocks 不允许重复索引")
         if self.sample_rate != 16000 or self.hop_length != 160:
             raise ValueError("本版预算固定在 16 kHz / hop=160")
         if not 0 < self.residual_scale <= 1 or self.norm_eps <= 0:
@@ -112,14 +94,13 @@ def load_config(path=None):
     path = Path(path) if path else Path(__file__).with_name("config.yaml")
     with path.open(encoding="utf-8") as f:
         data = yaml.safe_load(f)
-    for key in ("global_after_blocks", "high_mic_indices"):
-        if key in data and isinstance(data[key], list):
-            data[key] = tuple(data[key])
+    if "high_mic_indices" in data and isinstance(data["high_mic_indices"], list):
+        data["high_mic_indices"] = tuple(data["high_mic_indices"])
     return Config(**data)
 
 
 class Block(nn.Module):
-    """时频块：频率 MLP -> 通道 MLP -> 逐频时间 GRU。"""
+    """V7 时频块：频率 MLP -> 通道 MLP -> 逐频时间 GRU。"""
 
     def __init__(self, c):
         super().__init__()
@@ -173,82 +154,8 @@ class Block(nn.Module):
         return z + self.scale * self.proj(new_h), new_h
 
 
-class GlobalConvMixer(nn.Module):
-    """纯 1x1 Conv 全带通道x频率联合混合器（r=1，零 GRU，零新增状态）。"""
-
-    def __init__(self, c):
-        super().__init__()
-        self.scale = c.residual_scale
-        self.proj_dim = c.global_proj_dim
-        self.flat_dim = c.global_proj_dim * c.num_freqs
-        self.proj_in = nn.Sequential(
-            nn.Conv2d(c.dim, c.global_proj_dim, 1),
-            nn.BatchNorm2d(c.global_proj_dim, eps=c.norm_eps),
-        )
-        self.mlp = nn.Sequential(
-            nn.Conv2d(self.flat_dim, c.global_dim, 1),
-            nn.BatchNorm2d(c.global_dim, eps=c.norm_eps),
-            nn.ReLU(),
-            nn.Conv2d(c.global_dim, c.global_hidden, 1),
-            nn.BatchNorm2d(c.global_hidden, eps=c.norm_eps),
-            nn.ReLU(),
-            nn.Conv2d(c.global_hidden, c.global_dim, 1),
-            nn.BatchNorm2d(c.global_dim, eps=c.norm_eps),
-            nn.ReLU(),
-            nn.Conv2d(c.global_dim, self.flat_dim, 1),
-            nn.BatchNorm2d(self.flat_dim, eps=c.norm_eps),
-        )
-        self.proj_out = nn.Sequential(
-            nn.Conv2d(c.global_proj_dim, c.dim, 1),
-            nn.BatchNorm2d(c.dim, eps=c.norm_eps),
-        )
-        nn.init.normal_(self.proj_out[0].weight, std=1e-2)
-        with torch.no_grad():
-            self.proj_out[0].bias.zero_()
-
-    def forward(self, z):
-        b, _, f, t = z.shape
-        g = self.proj_in(z)
-        g = g.reshape(b, self.flat_dim, 1, t)
-        g = self.mlp(g)
-        g = g.reshape(b, self.proj_dim, f, t)
-        return z + self.scale * self.proj_out(g)
-
-
-class LowFreqHarmonicHead(nn.Module):
-    """0–4 kHz（低 128 点）专属谐波精修与复谱输出头。"""
-
-    def __init__(self, c):
-        super().__init__()
-        self.scale = c.residual_scale
-        self.freq_refine = nn.Sequential(
-            nn.Conv2d(c.low_bins, c.low_head_freq_rank, 1),
-            nn.BatchNorm2d(c.low_head_freq_rank, eps=c.norm_eps),
-            nn.ReLU(),
-            nn.Conv2d(c.low_head_freq_rank, c.low_bins, 1),
-            nn.BatchNorm2d(c.low_bins, eps=c.norm_eps),
-        )
-        pad = c.low_head_kernel // 2
-        self.local_conv = nn.Sequential(
-            nn.Conv2d(c.dim, c.dim, (c.low_head_kernel, 1), padding=(pad, 0)),
-            nn.BatchNorm2d(c.dim, eps=c.norm_eps),
-            nn.ReLU(),
-        )
-        self.out = nn.Conv2d(c.dim, 2, (3, 1), padding=(1, 0))
-        nn.init.normal_(self.out.weight, std=1e-3)
-        with torch.no_grad():
-            self.out.bias.zero_()
-
-    def forward(self, z_low):
-        z_low = z_low + self.scale * self.freq_refine(
-            z_low.transpose(1, 2).contiguous()
-        ).transpose(1, 2).contiguous()
-        z_low = z_low + self.scale * self.local_conv(z_low)
-        return self.out(z_low)
-
-
 class SharedTFEnhancerV9TriMic(nn.Module):
-    """训练接口 x=[B,M,2,256,T]（默认 M=3: [FF, FB, VPU]）；输出增强谱 [B,2,256,T] 与单一状态张量。"""
+    """基于 V7 主干的 3 路增强模型：输入 x=[B,M,2,256,T]（默认 [FF, FB, VPU]），输出 [B,2,256,T] 与单一状态张量。"""
 
     def __init__(self, config=None):
         super().__init__()
@@ -257,12 +164,13 @@ class SharedTFEnhancerV9TriMic(nn.Module):
         self.erb = ERBTransform(output_freqs=c.num_freqs, low_bins=c.low_bins)
         self.encoder = nn.Conv2d(2 * c.num_mics, c.dim, (3, 1), padding=(1, 0))
         self.blocks = nn.ModuleDict({k: Block(c) for k in dict.fromkeys(c.pattern)})
-        self.global_mixers = nn.ModuleDict({str(i): GlobalConvMixer(c) for i in c.global_after_blocks})
-        self.low_head = LowFreqHarmonicHead(c)
+        self.low_head = nn.Conv2d(c.dim, 2, (3, 1), padding=(1, 0))
         high_out_channels = 4 if c.high_fusion_mode == "dual_complex" else 1
         self.high_head = nn.Conv2d(c.dim, high_out_channels, (3, 1), padding=(1, 0))
+        nn.init.normal_(self.low_head.weight, std=1e-3)
         nn.init.normal_(self.high_head.weight, std=1e-3)
         with torch.no_grad():
+            self.low_head.bias.zero_()
             self.high_head.bias.zero_()
             if c.high_fusion_mode == "dual_complex":
                 # 初始锚定主参考麦实部增益，副麦初始为 0，保证训练初期平滑过渡且双路均有非零梯度。
@@ -357,12 +265,9 @@ class SharedTFEnhancerV9TriMic(nn.Module):
             high_refs = (x[:, c.reference_mic],)
         z = self.encoder(self.erb.encode(x.reshape(b, 2 * c.num_mics, 256, t)))
         out_states = []
-        for idx, (key, part) in enumerate(zip(c.pattern, self.split_state(state))):
+        for key, part in zip(c.pattern, self.split_state(state)):
             z, part = self.blocks[key](z, part)
             out_states.append(part)
-            tag = str(idx)
-            if tag in self.global_mixers:
-                z = self.global_mixers[tag](z)
         y, aux = self.output_spectrum(z, high_refs)
         next_state = torch.cat(out_states, dim=1)
         return (y, next_state, aux) if return_aux else (y, next_state)
@@ -375,7 +280,7 @@ class SharedTFEnhancerV9TriMic(nn.Module):
 
 
 class FrameExport(nn.Module):
-    """固定 B=1/T=1 单帧部署图；2 入 2 出，沿用单一张量状态接口。"""
+    """固定 B=1/T=1 单帧部署图；2 入 2 出，沿用 V7 单一张量状态接口。"""
 
     def __init__(self, model):
         super().__init__()
@@ -397,31 +302,24 @@ class FrameExport(nn.Module):
             high_refs = (x[:, 2 * r : 2 * r + 2],)
         z = m.encoder(m.erb.encode(x))
         out = []
-        for idx, (key, part) in enumerate(zip(c.pattern, m.split_state(state))):
+        for key, part in zip(c.pattern, m.split_state(state)):
             z, part = m.blocks[key].frame(z, part)
             out.append(part)
-            tag = str(idx)
-            if tag in m.global_mixers:
-                z = m.global_mixers[tag](z)
         y, _ = m.output_spectrum(z, high_refs)
         return y, torch.cat(out, dim=1)
 
 
-def _fuse_sequential_conv_bn(seq):
-    for i in range(len(seq) - 1):
-        if isinstance(seq[i], nn.Conv2d) and isinstance(seq[i + 1], nn.BatchNorm2d):
-            seq[i] = torch.nn.utils.fusion.fuse_conv_bn_eval(seq[i], seq[i + 1])
-            seq[i + 1] = nn.Identity()
-
-
 def fold_bn(model):
-    """折叠全网所有 BN（含 Block、GlobalConvMixer、LowFreqHarmonicHead），使交付图零归一化算子。"""
+    """折叠全网所有 BN，使交付图零归一化算子。"""
     if model.training:
         raise ValueError("BN 折叠前必须 eval")
     result = copy.deepcopy(model)
     for block in result.blocks.values():
-        _fuse_sequential_conv_bn(block.freq)
-        _fuse_sequential_conv_bn(block.channel)
+        for seq in (block.freq, block.channel):
+            for i in range(len(seq) - 1):
+                if isinstance(seq[i], nn.Conv2d) and isinstance(seq[i + 1], nn.BatchNorm2d):
+                    seq[i] = torch.nn.utils.fusion.fuse_conv_bn_eval(seq[i], seq[i + 1])
+                    seq[i + 1] = nn.Identity()
         bn = block.time_norm
         if isinstance(bn, nn.BatchNorm2d):
             scale = bn.weight / torch.sqrt(bn.running_var + bn.eps)
@@ -431,17 +329,11 @@ def fold_bn(model):
                 block.gru.bias_ih_l0 += weight @ shift
                 weight.mul_(scale)
             block.time_norm = nn.Identity()
-    for mixer in result.global_mixers.values():
-        _fuse_sequential_conv_bn(mixer.proj_in)
-        _fuse_sequential_conv_bn(mixer.mlp)
-        _fuse_sequential_conv_bn(mixer.proj_out)
-    _fuse_sequential_conv_bn(result.low_head.freq_refine)
-    _fuse_sequential_conv_bn(result.low_head.local_conv)
     return result
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="构建 V9TriMic 默认配置")
+    p = argparse.ArgumentParser(description="构建 V9TriMic（基于 V7 主干）默认配置")
     p.add_argument("--config")
     args = p.parse_args()
     m = SharedTFEnhancerV9TriMic(load_config(args.config)).eval()

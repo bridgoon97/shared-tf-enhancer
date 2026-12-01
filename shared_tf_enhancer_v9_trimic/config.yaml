@@ -1,5 +1,5 @@
-# V9 TriMic：3路联合输入 [FF, FB, VPU] + 4-8 kHz 双麦复数加权融合头。
-# 沿用 V8 方案 B（零 seq_len>1 GRU，纯 1x1 Conv 全带混合 + 低频谐波精修头）。
+# V9 TriMic（基于 V7 主干）：3路联合输入 [FF, FB, VPU] + 4-8 kHz 双麦复数加权融合头。
+# 沿用已验证的 V7 1.0 MB / 4.07 G/s 预算，确保端侧 10 ms 帧耗时边界。
 num_freqs: 160
 low_bins: 128
 high_bands: 32
@@ -10,21 +10,15 @@ high_fusion_mode: dual_complex
 high_mic_indices: [0, 1]
 dim: 32
 hidden_dim: 32
-freq_rank: 224
+freq_rank: 160
 channel_hidden: 192
 pattern: ABCD
-global_after_blocks: [1, 3]
-global_proj_dim: 16
-global_dim: 64
-global_hidden: 128
-low_head_freq_rank: 192
-low_head_kernel: 5
 residual_scale: 0.5
 sample_rate: 16000
 hop_length: 160
 norm_eps: 0.00001
 max_flops_per_second: 6000000000
-max_memory_bytes: 2000000
+max_memory_bytes: 1000000
 instruction_task_reserve_bytes: 319028
 other_runtime_reserve_bytes: 0
 weight_bytes_per_element: 1

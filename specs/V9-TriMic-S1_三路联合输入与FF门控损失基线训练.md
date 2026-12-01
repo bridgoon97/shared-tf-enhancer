@@ -20,21 +20,21 @@ tags: [任务规格]
 > - **状态**：待派发
 
 ## 0. 本轮依据
-本单承接 [[V8-ConvGlobal-S1B_1.8M大容量方案B与V7极简基线70k对照]]。
+本单基于已验证算力的 V7 主干，承接 [[V7-Loss-S1B_n36管线极简基线损失70k控制变量对照]]。本轮不叠入未验证 `10 ms` 耗时的 V8 扩容。
 基于 14 位佩戴人 `7154` 条语音片段的 `FB/FF` 频响统计报告，两路麦均依赖佩戴且无全局最优通道。
 正常语音在 `0–4 kHz` 的 `FF` 特有跨人 std 为 `0.0–0.5 dB`，而 `FB` 为 `2.2–3.7 dB`。
 `FB` 在 `4–6 kHz` 跨人极差达 `18.8 dB`，在 `8 kHz` 全员下坠 `-6` 至 `-20 dB`。
 耳语语音在 `1–8 kHz` 的 `FF` 特有 std 为 `2.1–3.5 dB`，反超 `FB`，但 `FB` 在 `6–8 kHz` 仍下坠。
 
-因此本轮采用单阶段 3 路输入 `[FF, FB, VPU]`、双麦 `4–8 kHz` 复数加权头与 `S_FF` 监督。
+因此本轮在 V7 主干（`0.91 MB`、`4.07 G/s`）上改为单阶段 3 路输入 `[FF, FB, VPU]`、双麦 `4–8 kHz` 复数加权头与 `S_FF` 监督。
 `losses.py` 新增 `FF` 输入信噪比软门控、独立 IF 权重、STFT 自一致性与去均值 log-Mel。
 本轮显式关闭堵孔增强（`blockage_prob=0.0`），先把架构与损失收益独立归因，再进入第 2 步微调。
 
 ## 1. 目标与终止条件
-**目标**：验证 V9 三路模型在强外噪与风噪下能否自动利用 `FB` 高信噪比优势，同时保持相位连续且不伤 ASR。
+**目标**：验证基于 V7 主干的三路模型在强噪与风噪下能否自动利用 `FB` 优势，同时保相位连续与 ASR。
 
 **终止条件**（同时满足）：
-1. 拉取公开仓代码并跑通 `25` 项单测，核对随机初始化单帧 ONNX 与资源审计。
+1. 拉取公开仓代码并跑通 `24` 项单测，核对随机初始化单帧 ONNX 与资源审计。
 2. 完成 `whisper` 片段 `FF` 干净信噪比前置核查，明确异常样本处理边界。
 3. 通过 32 条强风噪样本 `800` 步过拟合前置门后，跑满 `70k` 步并完成反事实探针与堵孔基线摸底。
 4. §5 预先固定的判据 中 G0–G6 全部产出实测值与判定，按 §7 交付与停点 停下等验收。
@@ -49,13 +49,13 @@ tags: [任务规格]
 ## 3. 基线与输入
 | 项 | 值 | 来源 |
 |---|---|---|
-| 代码包 | `shared_tf_enhancer_v9_trimic`（折叠参数 `1,119,590`） | GitHub 公开仓 |
-| 预置单帧图 | `artifacts/stage2_v9_trimic_frame.onnx`（`262` 节点，`1.83 MB`，`5.25 G/s`） | 公开仓预导出产物 |
+| 代码包 | `shared_tf_enhancer_v9_trimic`（基于 V7 主干，折叠参数 `286,886`） | GitHub 公开仓 |
+| 预置单帧图 | `artifacts/stage2_v9_trimic_frame.onnx`（`216` 节点，`0.91 MB`，`4.07 G/s`） | 公开仓预导出产物 |
 | 通道顺序 | 固定 `[FF=0, FB=1, VPU=2]`，状态张量 `[B, 128, 160, 1]`（`80.0 KiB`） | `config.yaml` |
 | 监督目标 | 干净 `FF` 复谱 $S_{\text{FF}}$（核查 `whisper` 干净底噪边界） | 同步真机干净数据 |
 | 损失配置 | `tri_mic_stage1_loss_config()`（`snr_gate_enabled=True`） | `losses.py` |
 | 堵孔开关 | `BlockageAugmentConfig(blockage_prob=0.0)` | `augment.py` |
-| 主对照锚点 | 现有 2 路 `[Mic, VPU]` 基线（V7 或 V8 同数据口径） | 内网基线目录 |
+| 主对照锚点 | 现有 V7 两路 `[Mic, VPU]` 基线（同数据口径） | 内网基线目录 |
 
 上表冻结本轮输入边界。本轮不开启堵孔增强，专门验证 3 路融合与门控损失基线。
 
@@ -64,7 +64,7 @@ tags: [任务规格]
 
 ### 4.1 拉取公开仓、复跑单测与编译器预审
 1. 拉取公开仓最新 `main` 并记录精确 commit SHA，核对 `shared_tf_enhancer_v9_trimic` 完整存在。
-2. 运行全套 `25` 项单测：`python -m unittest shared_tf_enhancer_v9_trimic.test_model shared_tf_enhancer_v9_trimic.test_mapping shared_tf_enhancer_v9_trimic.test_losses shared_tf_enhancer_v9_trimic.test_augment -v`。如果任一项失败，就停下回报。
+2. 运行全套 `24` 项单测：`python -m unittest shared_tf_enhancer_v9_trimic.test_model shared_tf_enhancer_v9_trimic.test_mapping shared_tf_enhancer_v9_trimic.test_losses shared_tf_enhancer_v9_trimic.test_augment -v`。如果任一项失败，就停下回报。
 3. 如果当前环境有 NPU 编译器，就把 `artifacts/stage2_v9_trimic_frame.onnx` 送入编译器核验 SRAM 与单帧耗时。如果没有编译器，就标注为未验证并继续。
 
 ### 4.2 核查耳语样本 FF 干净信噪比边界
@@ -101,7 +101,7 @@ $$Y_{\text{high}}(f,t) = M_{\text{FF}}(f,t) X_{\text{FF}}(f,t) + M_{\text{FB}}(f
 
 | 编号 | 判据 | 阈值 | 不过时的动作 |
 |---|---|---|---|
-| G0 | 单测与静态审计 | `25` 项单测全过，导出图为 `262` 节点、`1,119,590` 折叠参数、内存 `<= 2.0 MB`、FLOPs `<= 6.0 G/s`、门控 `8 Sigmoid / 4 Tanh` | 停下核对代码与环境，不开训 |
+| G0 | 单测与静态审计 | `24` 项单测全过，导出图为 `216` 节点、`286,886` 折叠参数、内存 `<= 1.0 MB`、FLOPs `<= 4.2 G/s`、门控 `8 Sigmoid / 4 Tanh` | 停下核对代码与环境，不开训 |
 | G1 | 32 条风噪过拟合门 | `800` 步无 NaN/Inf，`full` 与 `zero_ff` 相对 `zero_fb` 的 SI-SDR 均高出至少 `2.0 dB` | 停下排查加噪与门控，不启动 `70k` |
 | G2 | 70k 满程训练稳定 | 全程无 NaN/Inf、无塌缩，`FF门控均值` 在风噪批低于干净批，稳态梯度均值 `< 60` | 停下排查梯度与门控尺度 |
 | G3 | 强风噪与高噪净收益 | 风噪与高外噪测试集 SI-SDR 相对 2 路基线净提升至少 `1.0 dB`，且 STOI 净提升至少 `0.015` | 停下复盘非对称加噪与高频头权重 |
@@ -119,7 +119,7 @@ $$Y_{\text{high}}(f,t) = M_{\text{FF}}(f,t) X_{\text{FF}}(f,t) + M_{\text{FB}}(f
 - 禁止向公开仓回传内网实测数值、音频或凭据。
 
 ## 7. 交付与停点
-- 公开仓 commit SHA、配置 SHA256、`25` 项单测结果与编译器预审记录。
+- 公开仓 commit SHA、配置 SHA256、`24` 项单测结果与编译器预审记录。
 - `whisper` 片段 `FF` 干净信噪比核查汇总与处理记录。
 - 32 条风噪过拟合门、70k 每 `5k` 步曲线摘要与 G0–G6 逐项判定表。
 - 反事实探针三组对比表、ASR 字错率对比表、四场景试听与 `0–8 kHz` 语谱图、三档堵孔摸底表。
@@ -128,3 +128,4 @@ $$Y_{\text{high}}(f,t) = M_{\text{FF}}(f,t) X_{\text{FF}}(f,t) + M_{\text{FB}}(f
 
 ## 8. 变更记录
 - 2026-12-01：创建 V9-TriMic-S1 规格。固定 3 路联合输入、双麦高频复融合与 FF SNR 门控损失的第 1 步基线训练与验证门禁。
+- 2026-12-01：按用户决定将主干由 V8 切回 V7（`286,886` 折叠参数、`0.91 MB`、`4.07 G/s`、`216` 节点），严守 `10 ms` 端侧算力边界。

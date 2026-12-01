@@ -14,7 +14,7 @@
 | `shared_tf_enhancer_v6_linmask/` | V6 线性无界乘性掩码（ABCD 四块） | 286,403 | 0.91 MB | 4.07 G | 223 | 低频线性复数掩码 + 高频 32 带实掩码 |
 | `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 186 | 新增 `HarmonicHybridLoss`（含零点梯度解劫持）与 `HarmonicGANLoss` |
 | `shared_tf_enhancer_v8_convglobal/` | V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头） | 1,119,107 | 1.82 MB | 5.25 G | 232 | 2 路输入 `[Mic, VPU]`，零 `seq_len>1` GRU，状态 `80.0 KiB` |
-| `shared_tf_enhancer_v9_trimic/` | **V9 TriMic（3 路联合输入 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合）** | **1,119,590** | **1.83 MB** | **5.25 G** | **262** | 新增 FF SNR 门控复谱、独立 IF、STFT 自一致性、CMVN log-Mel 与三档堵孔增强开关；状态保持 `80.0 KiB` 不变 |
+| `shared_tf_enhancer_v9_trimic/` | **V9 TriMic（基于 V7 主干，3 路 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合）** | **286,886** | **0.91 MB** | **4.07 G** | **216** | 守住 V7 1.0 MB / 10 ms 算力边界；新增 FF SNR 门控复谱、独立 IF、STFT 自一致性、CMVN log-Mel 与三档堵孔增强开关 |
 
 > 注：表中内存与 FLOPs 来自各版本 `resource_audit.py` 的静态审计（固定 `B=1/T=1`、FP16 激活、INT8 滤波器、DSP 持有状态），不替代芯片编译器实测。
 
@@ -47,7 +47,7 @@ python -m unittest \
   shared_tf_enhancer_v8_convglobal.test_mapping \
   shared_tf_enhancer_v8_convglobal.test_losses -v
 
-# 验证 V9 TriMic（25 项单测）
+# 验证 V9 TriMic（24 项单测）
 python -m unittest \
   shared_tf_enhancer_v9_trimic.test_model \
   shared_tf_enhancer_v9_trimic.test_mapping \
