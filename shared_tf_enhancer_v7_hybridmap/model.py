@@ -154,6 +154,26 @@ class Block(nn.Module):
         return z + self.scale*self.proj(new_h), new_h
 
 
+    def frame_native_gru(self, z, h0):
+        """单帧原生 nn.GRU 路径（seq_len=1, batch=F），不拆开 GRU 算子。
+
+        h0 形状为 [1, F, hidden_dim]，与 ONNX GRU 原生布局一致。
+        返回 (更新后的 z [1, C, F, 1], new_h [1, hidden_dim, F, 1])。
+        """
+        z = self.spatial(z)
+        v = self.time_norm(z)
+        _, d, f, _ = v.shape
+        x_in = v.reshape(1, d, f).transpose(1, 2)  # [seq=1, batch=F, C]
+        prev_bf = self.gru.batch_first
+        self.gru.batch_first = False
+        try:
+            _, hn = self.gru(x_in, h0)
+        finally:
+            self.gru.batch_first = prev_bf
+        new_h = hn.transpose(1, 2).reshape(1, self.gru.hidden_size, f, 1)
+        return z + self.scale * self.proj(new_h), new_h
+
+
 class SharedTFEnhancerV7HybridMap(nn.Module):
     """训练接口 x=[B,M,2,256,T]；输出增强谱 [B,2,256,T] 与单一状态张量。"""
     def __init__(self, config=None):
@@ -247,27 +267,37 @@ class FrameExport(nn.Module):
     """固定 B=1/T=1 的部署图；x=[1,2M,256,1]，通道排列 re0,im0,re1,im1。
 
     状态为【单一张量】 [1,H*depth,F,1]：每帧只需 1 次状态入 + 1 次状态出的 DMA，
-    整图共 2 入 2 出 = 4 次传输（原先 depth 份独立张量为 depth+1 入、depth+1 出）。
-    图内多一个等分 Split 与一个 Concat，换掉 2*(depth-1) 次 DMA。
+    整图共 2 入 2 出 = 4 次传输。
+    默认 unfold_gru=False：保留原生 ONNX GRU 算子（seq_len=1, batch=F），
+    避免拆开 GRU 破坏芯片后端融合加速；传入 unfold_gru=True 可回退旧版手展开图。
     """
-    def __init__(self, model):
+    def __init__(self, model, unfold_gru=False):
         super().__init__()
         if model.training or any(isinstance(m,nn.BatchNorm2d) for m in model.modules()):
             raise ValueError("部署适配器仅接受 eval 且已折叠 BN 的模型")
         self.model = model
+        self.unfold_gru = bool(unfold_gru)
 
     def forward(self, x, state):
         m = self.model
         c = m.config
         # 唯一与训练路径不同的地方：输入布局是扁平通道 [1,2M,256,1]，
-        # 参考麦按 (re,im) 成对切片。ERB、Block、掩码头、状态拆分合并
+        # 参考麦按 (re,im) 成对切片。ERB、Block、输出头、状态拆分合并
         # 全部复用训练期实现。
         ref = x[:, 2*c.reference_mic:2*c.reference_mic+2]
         z = m.encoder(m.erb.encode(x))
         out = []
-        for key, part in zip(c.pattern, m.split_state(state)):
-            z, part = m.blocks[key].frame(z,part)
-            out.append(part)
+        if self.unfold_gru:
+            for key, part in zip(c.pattern, m.split_state(state)):
+                z, part = m.blocks[key].frame(z,part)
+                out.append(part)
+        else:
+            # 一次批量转置把全部 depth 份状态转为 [depth, F, H]，避免每块单独转置 state
+            depth = len(c.pattern)
+            h_list = state.reshape(depth, c.hidden_dim, c.num_freqs).transpose(1, 2).split(1, dim=0)
+            for key, h0 in zip(c.pattern, h_list):
+                z, part = m.blocks[key].frame_native_gru(z, h0)
+                out.append(part)
         y, _ = m.output_spectrum(z,ref)
         return y, torch.cat(out, dim=1)
 

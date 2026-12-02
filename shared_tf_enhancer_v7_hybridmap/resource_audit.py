@@ -32,17 +32,25 @@ def audit(path,c):
     for name in used-constants.keys():
         if any(v<=0 for v in shapes[name]): raise ValueError(f"非静态 shape: {name}")
 
+    gru_y_outputs={n.output[0] for n in graph.node if n.op_type=="GRU" and n.output and n.output[0]}
+
     def storage(name):
         shape=list(shapes[name])
-        if len(shape)==4: shape[1]=align(shape[1],16)
+        if name in gru_y_outputs: shape[-1]=align(shape[-1],16)
+        elif len(shape)==4: shape[1]=align(shape[1],16)
+        elif len(shape)==3: shape[-1]=align(shape[-1],16)
         elif len(shape)==2: shape=[align(v,16) for v in shape]
         # 浮点数据流按 FP16，两字节；不因 INT8 潜力缩小本次预算。
         return align(max(1,elements(shape))*2,512)
 
-    # 卷积/矩阵乘的滤波器按部署 dtype 计；bias 与整型常量单列。
-    # rank>1 的浮点常量视为滤波器，1 维浮点常量视为 bias。
+    # 卷积/矩阵乘/GRU 的滤波器按部署 dtype 计；bias 与整型常量单列。
+    # GRU 输入顺序：0=X, 1=W(filter), 2=R(filter), 3=B(bias, 2D [dir,6H])。
     filters={x for n in graph.node if n.op_type in ("Conv","MatMul")
              for x in n.input[1:2] if x in constants}
+    filters.update(x for n in graph.node if n.op_type=="GRU"
+                   for x in n.input[1:3] if x in constants)
+    gru_biases={x for n in graph.node if n.op_type=="GRU"
+                for x in n.input[3:4] if x in constants}
     weights={}; dequant=0
     for name,array in constants.items():
         key=id(array)
@@ -51,6 +59,8 @@ def audit(path,c):
         # 也分别计数，避免随机模型的零 bias 被去重后低估训练后内存。
         if array.dtype.kind!="f":
             per=array.dtype.itemsize
+        elif name in gru_biases:
+            per=c.bias_bytes_per_element
         elif name in filters or array.ndim>1:
             per=c.weight_bytes_per_element
         else:
@@ -59,7 +69,11 @@ def audit(path,c):
     if c.dequant_bytes_per_output_channel:
         # INT8 的逐通道反量化表：按【打包成一块】计，不做逐张量 512B 对齐
         # （用户工具口径：2,432 个输出通道 × 8 B = 19,456 B，无逐表对齐）。
-        channels=sum(shapes[name][0] for name in filters)
+        def _out_ch(name):
+            s=shapes[name]
+            if len(s)==3: return s[0]*s[1]   # GRU W/R: [num_dir, 3H, in_dim]
+            return s[0] if len(s)==4 else s[-1]
+        channels=sum(_out_ch(name) for name in filters)
         dequant=align(channels*c.dequant_bytes_per_output_channel,512)
     flops=Counter(); copies=0
     for n in graph.node:
@@ -78,6 +92,13 @@ def audit(path,c):
             a,b=shapes[n.input[0]],shapes[n.input[1]]
             batch=elements(np.broadcast_shapes(tuple(a[:-2]),tuple(b[:-2])))
             flops["矩阵乘_KN16对齐_M不对齐"]+=2*batch*a[-2]*align(a[-1],16)*align(b[-1],16)
+        elif n.op_type=="GRU":
+            # ONNX GRU: X=[seq,batch,I], W=[dir,3H,I], R=[dir,3H,H]
+            x_s,w_s,r_s=shapes[n.input[0]],shapes[n.input[1]],shapes[n.input[2]]
+            seq,batch,in_dim=x_s; num_dir,h3,h_dim=r_s
+            flops["GRU矩阵投影_16对齐"]+=2*seq*batch*num_dir*align(h3,16)*(align(in_dim,16)+align(h_dim,16))
+            flops["GRU门控非线性估计_每元素20操作"]+=3*20*seq*batch*num_dir*h_dim
+            flops["GRU门控逐元素估计"]+=8*seq*batch*num_dir*h_dim
         elif n.op_type=="LayerNormalization": flops["归一化估计"]+=10*count
         elif n.op_type in ("Sigmoid","Tanh"):
             flops["非线性估计_每元素20操作"]+=20*count

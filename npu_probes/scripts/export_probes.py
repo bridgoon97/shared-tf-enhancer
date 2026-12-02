@@ -1,7 +1,8 @@
-"""生成 NPU 编译器微基准探针包（P0–P7）：单帧静态 ONNX、31 帧流式校验与静态资源审计。
+"""生成 NPU 编译器微基准探针包（原生 GRU 版，P0/P0b/P1–P7）：单帧静态 ONNX、31 帧流式校验与静态资源审计。
 
-本脚本不改动 shared_tf_enhancer_v7_hybridmap 与 shared_tf_enhancer_v8_convglobal 源码。
-所有探针均使用固定随机种子初始化，仅用于硬件编译测速、SRAM 核算与算子映射核验，不代表音质。
+默认所有含 GRU 的探针均保留原生 ONNX GRU 算子（seq_len=1, batch=F，不拆开），
+仅 P0 保留旧版手展开 GRU 作为单变量 A/B 参照，量化拆开 GRU 带来的时延代价。
+本脚本不改动 V7/V8 模型训练定义；所有探针均为随机初始化，仅用于硬件测速与 SRAM 核算。
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import json
 import math
 import sys
 from collections import Counter
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,15 +24,22 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+# 自动定位包含 shared_tf_enhancer_v7_hybridmap 的仓库根目录（兼容本机交付目录与公开代码仓）
+_HERE = Path(__file__).resolve()
+_PROJECT_ROOT = None
+for _cand in (_HERE.parents[2], _HERE.parents[3], Path.cwd()):
+    if (_cand / "shared_tf_enhancer_v7_hybridmap").is_dir():
+        _PROJECT_ROOT = _cand
+        break
+if _PROJECT_ROOT is None:
+    raise RuntimeError("未找到 shared_tf_enhancer_v7_hybridmap 目录，请在项目根目录运行")
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
 from shared_tf_enhancer_v7_hybridmap import model as v7_mod
 from shared_tf_enhancer_v8_convglobal import model as v8_mod
 
-
-OUT_ROOT = Path(__file__).resolve().parents[1]
+OUT_ROOT = _HERE.parents[1]
 ONNX_DIR = OUT_ROOT / "onnx"
 
 
@@ -51,11 +58,23 @@ def _scale_conv_inplace(conv: nn.Conv2d, scale: float) -> None:
             conv.bias.mul_(scale)
 
 
+def _run_native_gru(gru: nn.GRU, v: torch.Tensor, h0: torch.Tensor) -> torch.Tensor:
+    """以 ONNX 原生布局 [seq=1, batch=F, C] 调用 nn.GRU，返回 [1, H, F, 1]。"""
+    _, d, f, _ = v.shape
+    x_in = v.reshape(1, d, f).transpose(1, 2)
+    prev_bf = gru.batch_first
+    gru.batch_first = False
+    try:
+        _, hn = gru(x_in, h0)
+    finally:
+        gru.batch_first = prev_bf
+    return hn.transpose(1, 2).reshape(1, gru.hidden_size, f, 1)
+
+
 # ---------------------------------------------------------------------------
-# P1: V7 零重训数学等价精简导出器（不改模型参数定义，仅折叠与改写部署图）
+# 通用折叠：BN + residual_scale (0.5) 全部折进末层 Conv2d
 # ---------------------------------------------------------------------------
 def fold_bn_and_scale_v7(model: v7_mod.SharedTFEnhancerV7HybridMap) -> v7_mod.SharedTFEnhancerV7HybridMap:
-    """在 V7 fold_bn 基础上，进一步将 residual_scale (0.5) 吸收进三处末层 Conv2d。"""
     folded = v7_mod.fold_bn(model)
     for block in folded.blocks.values():
         s = block.scale
@@ -66,17 +85,16 @@ def fold_bn_and_scale_v7(model: v7_mod.SharedTFEnhancerV7HybridMap) -> v7_mod.Sh
     return folded
 
 
-class CleanV7FrameExport(nn.Module):
-    """P1 精简单帧图：与 P0 逐帧数学等价，删 12 个残差 Mul、4 个 GRU Mul、4 个 Sigmoid 与 4 个 ERB Transpose。"""
+class CleanNativeGRUV7Export(nn.Module):
+    """原生 GRU + 折叠 12 个残差 *0.5 + 删 4 个 ERB 转置（零重训，与 P0/P0b 数学等价）。"""
 
     def __init__(self, folded_scaled_model: v7_mod.SharedTFEnhancerV7HybridMap):
         super().__init__()
         if folded_scaled_model.training or any(
             isinstance(m, nn.BatchNorm2d) for m in folded_scaled_model.modules()
         ):
-            raise ValueError("CleanV7FrameExport 仅接受 eval 且已折叠 BN 的模型")
+            raise ValueError("CleanNativeGRUV7Export 仅接受 eval 且已折叠 BN 的模型")
         self.model = folded_scaled_model
-        # 预存转置后的常量 ERB 矩阵，供单帧零转置 MatMul 使用
         self.register_buffer("erb_analysis_t", folded_scaled_model.erb.analysis_matrix.t().contiguous())
         self.register_buffer("erb_synthesis_t", folded_scaled_model.erb.synthesis_matrix.t().contiguous())
 
@@ -95,34 +113,22 @@ class CleanV7FrameExport(nn.Module):
         g = band_gain.reshape(1, high_bands)
         return torch.matmul(g, self.erb_synthesis_t).reshape(1, 1, 256 - low_bins, 1)
 
-    @staticmethod
-    def _block_frame_clean(block: v7_mod.Block, z: torch.Tensor, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # 残差系数 0.5 已吸收进 freq[3] / channel[3] / proj，直接相加即可
-        z = z + block.freq(z.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
-        z = z + block.channel(z)
-        v = block.time_norm(z)
-        gx = F.conv2d(v, block.gru.weight_ih_l0[:, :, None, None], block.gru.bias_ih_l0)
-        gh = F.conv2d(h, block.gru.weight_hh_l0[:, :, None, None], block.gru.bias_hh_l0)
-        hs = block.gru.hidden_size
-        xrz, xn = gx.split([2 * hs, hs], dim=1)
-        hrz, hn = gh.split([2 * hs, hs], dim=1)
-        # 合并 r/z 门相加与 Sigmoid：2 次小宽 Sigmoid 压成 1 次双倍宽 Sigmoid
-        rz = torch.sigmoid(xrz + hrz)
-        r, gate = rz.split([hs, hs], dim=1)
-        candidate = torch.tanh(xn + r * hn)
-        # 等价改写 (1 - gate) * candidate + gate * h = candidate + gate * (h - candidate)，每块省 1 次 Mul
-        new_h = candidate + gate * (h - candidate)
-        return z + block.proj(new_h), new_h
-
     def forward(self, x: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         m = self.model
         c = m.config
         ref = x[:, 2 * c.reference_mic : 2 * c.reference_mic + 2]
         z = m.encoder(self._erb_encode_frame(x))
+        depth = len(c.pattern)
+        h_list = state.reshape(depth, c.hidden_dim, c.num_freqs).transpose(1, 2).split(1, dim=0)
         out_states = []
-        for key, part in zip(c.pattern, m.split_state(state)):
-            z, part = self._block_frame_clean(m.blocks[key], z, part)
-            out_states.append(part)
+        for key, h0 in zip(c.pattern, h_list):
+            blk = m.blocks[key]
+            z = z + blk.freq(z.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
+            z = z + blk.channel(z)
+            v = blk.time_norm(z)
+            new_h = _run_native_gru(blk.gru, v, h0)
+            z = z + blk.proj(new_h)
+            out_states.append(new_h)
         low = c.low_bins
         low_spec = m.low_head(z[:, :, :low])
         band_gain = m.high_head(z[:, :, low:])
@@ -131,11 +137,40 @@ class CleanV7FrameExport(nn.Module):
         return y, torch.cat(out_states, dim=1)
 
 
+class NativeGRUV8Export(nn.Module):
+    """V8 1.82M 方案 B 的原生 GRU 单帧导出器（与原 V8 权重逐位等价，不拆 GRU）。"""
+
+    def __init__(self, folded_v8: v8_mod.SharedTFEnhancerV8ConvGlobal):
+        super().__init__()
+        self.model = folded_v8
+
+    def forward(self, x: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.model
+        c = m.config
+        ref = x[:, 2 * c.reference_mic : 2 * c.reference_mic + 2]
+        z = m.encoder(m.erb.encode(x))
+        depth = len(c.pattern)
+        h_list = state.reshape(depth, c.hidden_dim, c.num_freqs).transpose(1, 2).split(1, dim=0)
+        out_states = []
+        for idx, (key, h0) in enumerate(zip(c.pattern, h_list)):
+            blk = m.blocks[key]
+            z = blk.spatial(z)
+            v = blk.time_norm(z)
+            new_h = _run_native_gru(blk.gru, v, h0)
+            z = z + blk.scale * blk.proj(new_h)
+            out_states.append(new_h)
+            tag = str(idx)
+            if tag in m.global_mixers:
+                z = m.global_mixers[tag](z)
+        y, _ = m.output_spectrum(z, ref)
+        return y, torch.cat(out_states, dim=1)
+
+
 # ---------------------------------------------------------------------------
-# P4: 浅宽零转置 MatMul 频率 MLP 变体（严格流式等价，直接对照 P3）
+# P4: 浅宽零转置 MatMul 频率支路 + 原生 GRU（对照 P3）
 # ---------------------------------------------------------------------------
 class MatMulFreqBlock(nn.Module):
-    """与 V7 Block 同参数量与同功能，但 freq 支路在末维直接做右乘线性映射，单帧部署零 Transpose。"""
+    """与 V7 Block 同参数量与同功能，freq 支路改 2D 右乘 MatMul，部署零 freq-Transpose。"""
 
     def __init__(self, c: v7_mod.Config):
         super().__init__()
@@ -143,7 +178,6 @@ class MatMulFreqBlock(nn.Module):
         self.dim = c.dim
         self.num_freqs = c.num_freqs
         self.freq_rank = c.freq_rank
-        # 使用 Conv2d 保存与 V7 完全相同的参数命名与 BN 折叠方式，推理时转为 2D 权重右乘
         self.freq1 = nn.Linear(c.num_freqs, c.freq_rank)
         self.freq_bn1 = nn.BatchNorm1d(c.freq_rank, eps=c.norm_eps)
         self.freq2 = nn.Linear(c.freq_rank, c.num_freqs)
@@ -262,8 +296,8 @@ def fold_matmul_model(model: ShallowMatMulEnhancer) -> ShallowMatMulEnhancer:
     return folded
 
 
-class ShallowMatMulFrameExport(nn.Module):
-    """P4 单帧图：freq 支路用零转置 2D MatMul（[C, F] @ [F, rank]），零 Transpose。"""
+class ShallowMatMulNativeGRUExport(nn.Module):
+    """P4 单帧图：freq 支路零转置 2D MatMul + 原生 GRU（不拆开）。"""
 
     def __init__(self, folded_model: ShallowMatMulEnhancer):
         super().__init__()
@@ -295,24 +329,17 @@ class ShallowMatMulFrameExport(nn.Module):
             dim=2,
         )
         z = m.encoder(enc_in)
+        depth = len(c.pattern)
+        h_list = state.reshape(depth, c.hidden_dim, c.num_freqs).transpose(1, 2).split(1, dim=0)
         out_states = []
-        for key, h in zip(c.pattern, torch.split(state, c.hidden_dim, dim=1)):
+        for key, h0 in zip(c.pattern, h_list):
             blk = m.blocks[key]
-            # 零转置 MatMul 频率 MLP：[1, C, F, 1] -> [C, F] @ [F, rank] -> ReLU -> @ [rank, F] -> [1, C, F, 1]
             zf = z.reshape(c.dim, c.num_freqs)
             zf = F.relu(torch.matmul(zf, self.w1_t[key]) + self.b1[key])
             zf = (torch.matmul(zf, self.w2_t[key]) + self.b2[key]).reshape(1, c.dim, c.num_freqs, 1)
             z = z + zf
             z = z + blk.channel(z)
-            gx = F.conv2d(z, blk.gru.weight_ih_l0[:, :, None, None], blk.gru.bias_ih_l0)
-            gh = F.conv2d(h, blk.gru.weight_hh_l0[:, :, None, None], blk.gru.bias_hh_l0)
-            hs = blk.gru.hidden_size
-            xrz, xn = gx.split([2 * hs, hs], dim=1)
-            hrz, hn = gh.split([2 * hs, hs], dim=1)
-            rz = torch.sigmoid(xrz + hrz)
-            r, gate = rz.split([hs, hs], dim=1)
-            candidate = torch.tanh(xn + r * hn)
-            new_h = candidate + gate * (h - candidate)
+            new_h = _run_native_gru(blk.gru, z, h0)
             z = z + blk.proj(new_h)
             out_states.append(new_h)
         low_spec = m.low_head(z[:, :, :low_bins])
@@ -325,11 +352,9 @@ class ShallowMatMulFrameExport(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# P5: 纯 Cube 因果时间卷积变体（零 Sigmoid / 零 Tanh，直接对照 P3 测量 GRU Vector 开销）
+# P5: 纯 Cube 因果时间卷积变体（零 GRU / 零 Sigmoid / 零 Tanh，对照 P3）
 # ---------------------------------------------------------------------------
 class CausalTConvBlock(nn.Module):
-    """与 P3 同壳，仅将时间 GRU 换成 k_t=3 因果时间卷积 + ReLU + 1x1 投影。"""
-
     def __init__(self, c: v7_mod.Config, kt: int = 3):
         super().__init__()
         self.scale = c.residual_scale
@@ -358,16 +383,17 @@ class CausalTConvBlock(nn.Module):
         )
 
     def forward(self, z: torch.Tensor, hist: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # hist: [B, (kt-1)*C, F, 1]，按 [t-2, t-1] 顺序存储
         z = z + self.scale * self.freq(z.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
         z = z + self.scale * self.channel(z)
         b, d, f, t = z.shape
-        prevs = torch.split(hist, d, dim=1)  # (kt-1) 份 [B, C, F, 1]
-        win = torch.cat((*prevs, z), dim=-1)  # [B, C, F, T + kt - 1]
+        prevs = torch.split(hist, d, dim=1)
+        win = torch.cat((*prevs, z), dim=-1)
         out = self.tconv(win)
-        next_prevs = [win[..., -(self.kt - 1) + i : -(self.kt - 1) + i + 1] if i < self.kt - 2 else win[..., -1:] for i in range(self.kt - 1)]
-        next_hist = torch.cat(next_prevs, dim=1)
-        return z + self.scale * out, next_hist
+        next_prevs = [
+            win[..., -(self.kt - 1) + i : -(self.kt - 1) + i + 1] if i < self.kt - 2 else win[..., -1:]
+            for i in range(self.kt - 1)
+        ]
+        return z + self.scale * out, torch.cat(next_prevs, dim=1)
 
 
 class ShallowTConvEnhancer(nn.Module):
@@ -451,7 +477,7 @@ class ShallowTConvFrameExport(nn.Module):
             z = z + blk.freq(z.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
             z = z + blk.channel(z)
             prev2, prev1 = torch.split(part, c.dim, dim=1)
-            win = torch.cat((prev2, prev1, z), dim=-1)  # [1, C, F, 3]
+            win = torch.cat((prev2, prev1, z), dim=-1)
             out = blk.tconv(win)
             z = z + out
             out_states.append(torch.cat((prev1, win[:, :, :, 2:3]), dim=1))
@@ -465,10 +491,13 @@ class ShallowTConvFrameExport(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 静态审计器（沿用 V7/V8 同口径，并补齐 Cube/Vector/搬运拆分与权重读取带宽）
+# 静态审计器（支持原生 GRU 与手展开 GRU 统一核算）
 # ---------------------------------------------------------------------------
 CUBE_OPS = {"Conv", "MatMul", "Gemm"}
-VECTOR_OPS = {"Add", "Sub", "Mul", "Div", "Relu", "Sigmoid", "Tanh", "Sqrt", "ReduceMean", "ReduceSum", "LayerNormalization", "Reciprocal"}
+VECTOR_OPS = {
+    "Add", "Sub", "Mul", "Div", "Relu", "Sigmoid", "Tanh",
+    "Sqrt", "ReduceMean", "ReduceSum", "LayerNormalization", "Reciprocal",
+}
 LAYOUT_OPS = {"Transpose", "Reshape", "Concat", "Slice", "Split", "Identity"}
 
 
@@ -477,7 +506,6 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
     onnx.checker.check_model(raw_model)
     graph = onnx.shape_inference.infer_shapes(raw_model, strict_mode=True, data_prop=True).graph
 
-    # 检查禁止算子与 seq_len>1 循环
     forbidden = {"Loop", "Scan", "SequenceConstruct", "SequenceAt", "BatchNormalization", "LayerNormalization"}
     op_set = {n.op_type for n in graph.node}
     bad = sorted(op_set & forbidden)
@@ -498,6 +526,13 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
     for name, arr in constants.items():
         shapes[name] = list(arr.shape)
 
+    # 断言所有 GRU 节点 seq_len == 1
+    for n in graph.node:
+        if n.op_type in ("GRU", "LSTM", "RNN"):
+            xs = shapes.get(n.input[0])
+            if not xs or xs[0] != 1:
+                raise AssertionError(f"{path.name} 的 {n.op_type} 节点 seq_len={xs}")
+
     used = {x for n in graph.node for x in [*n.input, *n.output] if x}
     missing = used - set(shapes)
     if missing:
@@ -506,51 +541,70 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
         if any(v <= 0 for v in shapes[name]):
             raise ValueError(f"{path.name} 存在非静态 shape: {name} -> {shapes[name]}")
 
+    gru_y_outputs = {n.output[0] for n in graph.node if n.op_type == "GRU" and n.output and n.output[0]}
+
     def storage(name: str) -> int:
         shape = list(shapes[name])
-        if len(shape) == 4:
+        if name in gru_y_outputs:
+            shape[-1] = align(shape[-1], 16)
+        elif len(shape) == 4:
             shape[1] = align(shape[1], 16)
+        elif len(shape) == 3:
+            shape[-1] = align(shape[-1], 16)
         elif len(shape) == 2:
             shape = [align(v, 16) for v in shape]
         return align(max(1, elements(shape)) * 2, 512)
 
-    filters = {
-        x
-        for n in graph.node
-        if n.op_type in ("Conv", "MatMul")
-        for x in n.input[1:2]
-        if x in constants
-    }
-    # 唯一常量存储（按 initializer 去重：反映权重复用后的真实静态内存）
+    filters = {x for n in graph.node if n.op_type in ("Conv", "MatMul") for x in n.input[1:2] if x in constants}
+    filters.update(x for n in graph.node if n.op_type == "GRU" for x in n.input[1:3] if x in constants)
+    gru_biases = {x for n in graph.node if n.op_type == "GRU" for x in n.input[3:4] if x in constants}
+
     unique_weights: dict[int, int] = {}
-    unique_weight_elems = 0
     for name, array in constants.items():
         key = id(array)
         if key in unique_weights:
             continue
         if array.dtype.kind != "f":
             per = array.dtype.itemsize
+        elif name in gru_biases:
+            per = bias_bytes
         elif name in filters or array.ndim > 1:
             per = weight_bytes
-            unique_weight_elems += array.size
         else:
             per = bias_bytes
-            unique_weight_elems += array.size
         unique_weights[key] = align(array.size * per + 32, 512)
 
-    dequant_channels = sum(shapes[name][0] if len(shapes[name]) == 4 else shapes[name][-1] for name in filters)
+    # 反量化表输出通道按唯一滤波器去重
+    unique_filter_ids: set[int] = set()
+    dequant_channels = 0
+    for name in filters:
+        key = id(constants[name])
+        if key in unique_filter_ids:
+            continue
+        unique_filter_ids.add(key)
+        s = shapes[name]
+        if len(s) == 3:
+            dequant_channels += s[0] * s[1]
+        elif len(s) == 4:
+            dequant_channels += s[0]
+        else:
+            dequant_channels += s[-1]
     dequant_bytes = align(dequant_channels * dequant_bytes_per_ch, 512) if dequant_bytes_per_ch else 0
     weights_total = sum(unique_weights.values()) + dequant_bytes
 
-    # 展开权重读取字节每帧（反映 ABAB / AABB 无片上缓存时的每帧权重读取流量）
     expanded_read_bytes = 0
     for n in graph.node:
         if n.op_type in ("Conv", "MatMul"):
             for idx, inp in enumerate(n.input[1:], start=1):
                 if inp in constants:
-                    arr = constants[inp]
                     per = weight_bytes if idx == 1 else bias_bytes
-                    expanded_read_bytes += arr.size * per
+                    expanded_read_bytes += constants[inp].size * per
+        elif n.op_type == "GRU":
+            for idx in (1, 2):
+                if idx < len(n.input) and n.input[idx] in constants:
+                    expanded_read_bytes += constants[n.input[idx]].size * weight_bytes
+            if len(n.input) > 3 and n.input[3] in constants:
+                expanded_read_bytes += constants[n.input[3]].size * bias_bytes
 
     flops: Counter[str] = Counter()
     copies = 0
@@ -570,6 +624,13 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
             a, b = shapes[n.input[0]], shapes[n.input[1]]
             batch = elements(list(np.broadcast_shapes(tuple(a[:-2]), tuple(b[:-2]))))
             flops["Cube_MatMul"] += 2 * batch * a[-2] * align(a[-1], 16) * align(b[-1], 16)
+        elif n.op_type == "GRU":
+            xs, ws, rs = shapes[n.input[0]], shapes[n.input[1]], shapes[n.input[2]]
+            seq, batch, in_dim = xs
+            num_dir, h3, h_dim = rs
+            flops["GRU_Proj"] += 2 * seq * batch * num_dir * align(h3, 16) * (align(in_dim, 16) + align(h_dim, 16))
+            flops["GRU_Nonlinear"] += 3 * 20 * seq * batch * num_dir * h_dim
+            flops["GRU_Eltwise"] += 8 * seq * batch * num_dir * h_dim
         elif n.op_type in ("Sigmoid", "Tanh"):
             flops["Vector_Nonlinear"] += 20 * count
         elif n.op_type in ("Add", "Sub", "Mul", "Div", "Relu", "Sqrt", "ReduceMean", "ReduceSum"):
@@ -579,7 +640,6 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
         else:
             raise ValueError(f"{path.name} 未覆盖算子: {n.op_type}")
 
-    # 静态存活峰值分析（不含原地优化假设）
     inputs = [v.name for v in graph.input if v.name not in constants]
     outputs = [v.name for v in graph.output]
     uses = Counter(i for n in graph.node for i in n.input if i and i not in constants)
@@ -606,13 +666,13 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
     state_names = {v for v in inputs + outputs if v.startswith("state")}
     state_bytes = sum(storage(v) for v in inputs + outputs if v in state_names)
     external_io = sum(storage(v) for v in inputs + outputs if v not in state_names)
-    # 沿用 V7/V8 静态预留 319,028 B 作为统一参考线（实测值由编译部门回填）
     inst_reserve = 319028
     planned_total = weights_total + peak + external_io + inst_reserve
 
     op_counts = Counter(n.op_type for n in graph.node)
     total_nodes = len(graph.node)
     cube_nodes = sum(op_counts[k] for k in CUBE_OPS)
+    gru_nodes = op_counts["GRU"]
     vector_nodes = sum(op_counts[k] for k in VECTOR_OPS)
     layout_nodes = sum(op_counts[k] for k in LAYOUT_OPS)
     const_nodes = op_counts["Constant"]
@@ -625,12 +685,14 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
         "输出shape": {v.name: shapes[v.name] for v in graph.output},
         "总节点数": total_nodes,
         "Cube算子数": cube_nodes,
+        "原生GRU节点数": gru_nodes,
         "Vector算子数": vector_nodes,
         "搬运重排算子数": layout_nodes,
         "Constant节点数": const_nodes,
         "关键算子": {
             "Conv": op_counts["Conv"],
             "MatMul": op_counts["MatMul"],
+            "GRU": op_counts["GRU"],
             "Transpose": op_counts["Transpose"],
             "Sigmoid": op_counts["Sigmoid"],
             "Tanh": op_counts["Tanh"],
@@ -645,8 +707,6 @@ def audit_onnx(path: Path, weight_bytes: int = 1, bias_bytes: int = 4, dequant_b
         },
         "FLOPs每帧": flops_frame,
         "FLOPs每秒_G": round(flops_frame * 100 / 1e9, 3),
-        "Cube_FLOPs占比_%": round((flops["Cube_Conv"] + flops["Cube_MatMul"]) / flops_frame * 100, 2),
-        "重排输出字节每帧_KB": round(copies / 1024, 1),
         "唯一权重对齐字节_KB": round(weights_total / 1024, 1),
         "无缓存权重读取每帧_KB": round(expanded_read_bytes / 1024, 1),
         "活跃张量峰值_KB": round(peak / 1024, 1),
@@ -664,7 +724,6 @@ def export_and_verify_31_frames(
     frame_model: nn.Module,
     num_mics: int = 2,
 ) -> tuple[Path, float, np.ndarray, np.ndarray]:
-    """导出 opset 17 静态单帧 ONNX，并在 ORT 中做 31 帧连续状态等价校验。"""
     ONNX_DIR.mkdir(parents=True, exist_ok=True)
     path = ONNX_DIR / filename
     full_model.eval()
@@ -682,7 +741,6 @@ def export_and_verify_31_frames(
         do_constant_folding=True,
     )
 
-    # 31 帧非零初始状态连续流式校验
     torch.manual_seed(1009)
     sample = torch.randn(1, num_mics, 2, 256, 31)
     state0 = torch.randn_like(init_state) * 0.1
@@ -709,26 +767,23 @@ def main() -> None:
     torch.set_num_threads(1)
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     ONNX_DIR.mkdir(parents=True, exist_ok=True)
-
     results: list[dict[str, Any]] = []
 
-    # ------------------------------------------------------------------
-    # P0: 原版 V7 基线
-    # ------------------------------------------------------------------
+    # 共享同一组随机初始化 V7 模型权重，用于 P0 / P0b / P1 严格等价三方对照
     torch.manual_seed(29)
     v7_cfg = v7_mod.load_config()
     v7_model = v7_mod.SharedTFEnhancerV7HybridMap(v7_cfg).eval()
     v7_folded = v7_mod.fold_bn(v7_model).eval()
+
+    # P0: 旧版 V7 手展开 GRU（对照锚点）
     p0_path, p0_err, p0_y, p0_s = export_and_verify_31_frames(
-        "P0", "P0_v7_base.onnx", v7_model, v7_mod.FrameExport(v7_folded)
+        "P0", "P0_v7_unfold_gru.onnx", v7_model, v7_mod.FrameExport(v7_folded, unfold_gru=True)
     )
     p0_audit = audit_onnx(p0_path)
     p0_audit.update(
         {
             "编号": "P0",
-            "名称": "V7 原版基线",
-            "结构摘要": "4独立块 ABCD, dim=32, hidden=32, freq=160, ch=192",
-            "对照关系": "全组基线锚点",
+            "名称": "V7 旧版(手拆GRU)",
             "唯一训练参数": sum(p.numel() for p in v7_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in v7_folded.parameters()),
             "31帧流式最大误差": p0_err,
@@ -736,23 +791,39 @@ def main() -> None:
     )
     results.append(p0_audit)
 
-    # ------------------------------------------------------------------
-    # P1: V7 零重训数学等价精简（复用 P0 同一实例权重！）
-    # ------------------------------------------------------------------
+    # P0b: V7 默认原生 GRU（不拆开，与 P0 同权重）
+    p0b_path, p0b_err, p0b_y, p0b_s = export_and_verify_31_frames(
+        "P0b", "P0b_v7_native_gru.onnx", v7_model, v7_mod.FrameExport(v7_folded, unfold_gru=False)
+    )
+    p0b_vs_p0 = float(max(np.max(np.abs(p0b_y - p0_y)), np.max(np.abs(p0b_s - p0_s))))
+    if p0b_vs_p0 >= 1e-5:
+        raise AssertionError(f"P0b 与 P0 同权重差异过大: {p0b_vs_p0:.3e}")
+    p0b_audit = audit_onnx(p0b_path)
+    p0b_audit.update(
+        {
+            "编号": "P0b",
+            "名称": "V7 默认(原生GRU)",
+            "唯一训练参数": sum(p.numel() for p in v7_model.parameters()),
+            "折叠后唯一参数": sum(p.numel() for p in v7_folded.parameters()),
+            "31帧流式最大误差": p0b_err,
+            "与P0同权重最大差异": p0b_vs_p0,
+        }
+    )
+    results.append(p0b_audit)
+
+    # P1: V7 原生 GRU + 零重训图精简（折 12 个 *0.5 + 删 4 个 ERB 转置，与 P0 同权重）
     v7_clean_folded = fold_bn_and_scale_v7(v7_model).eval()
     p1_path, p1_err, p1_y, p1_s = export_and_verify_31_frames(
-        "P1", "P1_v7_clean.onnx", v7_model, CleanV7FrameExport(v7_clean_folded)
+        "P1", "P1_v7_clean_native_gru.onnx", v7_model, CleanNativeGRUV7Export(v7_clean_folded)
     )
     p1_vs_p0 = float(max(np.max(np.abs(p1_y - p0_y)), np.max(np.abs(p1_s - p0_s))))
     if p1_vs_p0 >= 1e-5:
-        raise AssertionError(f"P1 与 P0 同权重等价校验失败: {p1_vs_p0:.3e}")
+        raise AssertionError(f"P1 与 P0 同权重差异过大: {p1_vs_p0:.3e}")
     p1_audit = audit_onnx(p1_path)
     p1_audit.update(
         {
             "编号": "P1",
-            "名称": "V7 零重训图精简",
-            "结构摘要": "同 P0 权重；折12个*0.5、GRU插值省4Mul、合并r/z门Sigmoid、删4个ERB转置",
-            "对照关系": "对比 P0：零重训减算子收益",
+            "名称": "V7 零重训精简(原生GRU)",
             "唯一训练参数": sum(p.numel() for p in v7_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in v7_clean_folded.parameters()),
             "31帧流式最大误差": p1_err,
@@ -761,23 +832,19 @@ def main() -> None:
     )
     results.append(p1_audit)
 
-    # ------------------------------------------------------------------
-    # P2: 已有 V8 1.82 MB 方案 B
-    # ------------------------------------------------------------------
+    # P2: V8 1.82M 方案 B（原生 GRU 版，同口径对照 P0b）
     torch.manual_seed(29)
     v8_cfg = v8_mod.load_config()
     v8_model = v8_mod.SharedTFEnhancerV8ConvGlobal(v8_cfg).eval()
     v8_folded = v8_mod.fold_bn(v8_model).eval()
     p2_path, p2_err, _, _ = export_and_verify_31_frames(
-        "P2", "P2_v8_1p8m.onnx", v8_model, v8_mod.FrameExport(v8_folded)
+        "P2", "P2_v8_1p8m_native_gru.onnx", v8_model, NativeGRUV8Export(v8_folded)
     )
     p2_audit = audit_onnx(p2_path)
     p2_audit.update(
         {
             "编号": "P2",
-            "名称": "V8 1.82M 方案B",
-            "结构摘要": "4独立块 freq=224 + 双点 GlobalConvMixer + LowFreqHarmonicHead",
-            "对照关系": "对比 P0：大权重(1.3MB)带宽与SRAM上限",
+            "名称": "V8 1.82M(原生GRU)",
             "唯一训练参数": sum(p.numel() for p in v8_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in v8_folded.parameters()),
             "31帧流式最大误差": p2_err,
@@ -785,30 +852,21 @@ def main() -> None:
     )
     results.append(p2_audit)
 
-    # ------------------------------------------------------------------
-    # P3: 2 块浅宽 AB (dim=64, hidden=64, freq=160, ch=192) + P1 精简
-    # ------------------------------------------------------------------
+    # P3: 2 块浅宽 AB (dim=64, hidden=64, freq=160, ch=192) + 原生 GRU + 精简
     torch.manual_seed(29)
     p3_cfg = v7_mod.Config(
-        pattern="AB",
-        dim=64,
-        hidden_dim=64,
-        freq_rank=160,
-        channel_hidden=192,
-        max_memory_bytes=2_000_000,
+        pattern="AB", dim=64, hidden_dim=64, freq_rank=160, channel_hidden=192, max_memory_bytes=2_000_000
     )
     p3_model = v7_mod.SharedTFEnhancerV7HybridMap(p3_cfg).eval()
     p3_folded = fold_bn_and_scale_v7(p3_model).eval()
     p3_path, p3_err, _, _ = export_and_verify_31_frames(
-        "P3", "P3_2blk_w64_conv.onnx", p3_model, CleanV7FrameExport(p3_folded)
+        "P3", "P3_2blk_w64_conv_gru.onnx", p3_model, CleanNativeGRUV7Export(p3_folded)
     )
     p3_audit = audit_onnx(p3_path)
     p3_audit.update(
         {
             "编号": "P3",
-            "名称": "2块浅宽(Conv+Transpose)",
-            "结构摘要": "2独立块 AB, dim=64, hidden=64, freq=160, ch=192 + P1精简（状态同为80KB）",
-            "对照关系": "对比 P0/P1：块数减半宽度翻倍的净时延收益",
+            "名称": "2块浅宽Conv(原生GRU)",
             "唯一训练参数": sum(p.numel() for p in p3_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in p3_folded.parameters()),
             "31帧流式最大误差": p3_err,
@@ -816,22 +874,18 @@ def main() -> None:
     )
     results.append(p3_audit)
 
-    # ------------------------------------------------------------------
-    # P4: 2 块浅宽 AB 零转置 MatMul 频率支路（与 P3 逐参数同尺寸）
-    # ------------------------------------------------------------------
+    # P4: 2 块浅宽 AB 零 freq-Transpose MatMul + 原生 GRU + 精简
     torch.manual_seed(29)
     p4_model = ShallowMatMulEnhancer(p3_cfg).eval()
     p4_folded = fold_matmul_model(p4_model).eval()
     p4_path, p4_err, _, _ = export_and_verify_31_frames(
-        "P4", "P4_2blk_w64_matmul.onnx", p4_model, ShallowMatMulFrameExport(p4_folded)
+        "P4", "P4_2blk_w64_matmul_gru.onnx", p4_model, ShallowMatMulNativeGRUExport(p4_folded)
     )
     p4_audit = audit_onnx(p4_path)
     p4_audit.update(
         {
             "编号": "P4",
-            "名称": "2块浅宽(零转置MatMul)",
-            "结构摘要": "同 P3 尺寸，freq 支路改 2D 右乘 MatMul，全网零 Transpose",
-            "对照关系": "对比 P3：MatMul 替代 Transpose+Conv1x1 真实快慢",
+            "名称": "2块浅宽MatMul(原生GRU)",
             "唯一训练参数": sum(p.numel() for p in p4_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in p4_folded.parameters()),
             "31帧流式最大误差": p4_err,
@@ -839,9 +893,7 @@ def main() -> None:
     )
     results.append(p4_audit)
 
-    # ------------------------------------------------------------------
-    # P5: 2 块浅宽 AB 因果时间卷积（零 GRU / 零 Sigmoid / 零 Tanh）
-    # ------------------------------------------------------------------
+    # P5: 2 块浅宽 AB 纯 Cube 因果卷积（零 GRU）
     torch.manual_seed(29)
     p5_model = ShallowTConvEnhancer(p3_cfg, kt=3).eval()
     p5_folded = fold_tconv_model(p5_model).eval()
@@ -853,8 +905,6 @@ def main() -> None:
         {
             "编号": "P5",
             "名称": "2块浅宽(纯Cube因果卷积)",
-            "结构摘要": "同 P3 外壳，时间 GRU 换 k_t=3 因果 Conv+ReLU，零 Sigmoid/Tanh（2帧历史状态）",
-            "对照关系": "对比 P3：量化 GRU 的 Vector 门控耗时占比",
             "唯一训练参数": sum(p.numel() for p in p5_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in p5_folded.parameters()),
             "31帧流式最大误差": p5_err,
@@ -862,30 +912,21 @@ def main() -> None:
     )
     results.append(p5_audit)
 
-    # ------------------------------------------------------------------
-    # P6: ABAB 权重复用宽版（2 份权重执行 4 步，dim=48, freq=192, ch=192）
-    # ------------------------------------------------------------------
+    # P6: ABAB 权重复用宽版 (dim=48, hidden=48, freq=192, ch=192) + 原生 GRU + 精简
     torch.manual_seed(29)
     p6_cfg = v7_mod.Config(
-        pattern="ABAB",
-        dim=48,
-        hidden_dim=48,
-        freq_rank=192,
-        channel_hidden=192,
-        max_memory_bytes=2_000_000,
+        pattern="ABAB", dim=48, hidden_dim=48, freq_rank=192, channel_hidden=192, max_memory_bytes=2_000_000
     )
     p6_model = v7_mod.SharedTFEnhancerV7HybridMap(p6_cfg).eval()
     p6_folded = fold_bn_and_scale_v7(p6_model).eval()
     p6_path, p6_err, _, _ = export_and_verify_31_frames(
-        "P6", "P6_abab_w48.onnx", p6_model, CleanV7FrameExport(p6_folded)
+        "P6", "P6_abab_w48_gru.onnx", p6_model, CleanNativeGRUV7Export(p6_folded)
     )
     p6_audit = audit_onnx(p6_path)
     p6_audit.update(
         {
             "编号": "P6",
-            "名称": "ABAB 权重复用宽版",
-            "结构摘要": "2份权重交替跑4步 ABAB, dim=48, hidden=48, freq=192, ch=192 + P1精简",
-            "对照关系": "对比 P0/P1/P3：核实权重与指令真复用及4步帧时延",
+            "名称": "ABAB权重复用(原生GRU)",
             "唯一训练参数": sum(p.numel() for p in p6_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in p6_folded.parameters()),
             "31帧流式最大误差": p6_err,
@@ -893,30 +934,21 @@ def main() -> None:
     )
     results.append(p6_audit)
 
-    # ------------------------------------------------------------------
-    # P7: AABB 连续复用宽版（与 P6 逐参数一致，仅改执行顺序）
-    # ------------------------------------------------------------------
+    # P7: AABB 连续复用宽版 + 原生 GRU + 精简
     torch.manual_seed(29)
     p7_cfg = v7_mod.Config(
-        pattern="AABB",
-        dim=48,
-        hidden_dim=48,
-        freq_rank=192,
-        channel_hidden=192,
-        max_memory_bytes=2_000_000,
+        pattern="AABB", dim=48, hidden_dim=48, freq_rank=192, channel_hidden=192, max_memory_bytes=2_000_000
     )
     p7_model = v7_mod.SharedTFEnhancerV7HybridMap(p7_cfg).eval()
     p7_folded = fold_bn_and_scale_v7(p7_model).eval()
     p7_path, p7_err, _, _ = export_and_verify_31_frames(
-        "P7", "P7_aabb_w48.onnx", p7_model, CleanV7FrameExport(p7_folded)
+        "P7", "P7_aabb_w48_gru.onnx", p7_model, CleanNativeGRUV7Export(p7_folded)
     )
     p7_audit = audit_onnx(p7_path)
     p7_audit.update(
         {
             "编号": "P7",
-            "名称": "AABB 连续复用宽版",
-            "结构摘要": "同 P6 参数，顺序改 AABB（同块连续跑2遍，测试片上权重缓存命中）",
-            "对照关系": "对比 P6：测连续复用 vs 交替复用的权重搬运差",
+            "名称": "AABB连续复用(原生GRU)",
             "唯一训练参数": sum(p.numel() for p in p7_model.parameters()),
             "折叠后唯一参数": sum(p.numel() for p in p7_folded.parameters()),
             "31帧流式最大误差": p7_err,
@@ -924,15 +956,11 @@ def main() -> None:
     )
     results.append(p7_audit)
 
-    # 写入 JSON 明细
-    (OUT_ROOT / "审计明细.json").write_text(
-        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    (OUT_ROOT / "审计明细.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 写入 CSV 编译回填模板（UTF-8-SIG 方便 Excel 直接打开）
     csv_path = OUT_ROOT / "编译结果回填模板.csv"
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
+    with csv_path.open("w", encoding="utf-8-sig", newline="\n") as f:
+        writer = csv.writer(f, lineterminator="\n")
         writer.writerow(
             [
                 "编号",
@@ -953,15 +981,14 @@ def main() -> None:
         for r in results:
             writer.writerow([r["编号"], r["onnx文件"], "", "", "", "", "", "", "", "", "", "", ""])
 
-    # 打印汇总
     for r in results:
         ko = r["关键算子"]
         print(
-            f"{r['编号']} | {r['onnx文件']:24s} | params={r['折叠后唯一参数']:7d} | "
-            f"nodes={r['总节点数']:3d} (Cube={r['Cube算子数']:2d}, Vec={r['Vector算子数']:2d}, Lay={r['搬运重排算子数']:2d}) | "
+            f"{r['编号']:3s} | {r['onnx文件']:28s} | params={r['折叠后唯一参数']:7d} | "
+            f"nodes={r['总节点数']:3d} (Cube={r['Cube算子数']:2d}, GRU={r['原生GRU节点数']:1d}, Vec={r['Vector算子数']:2d}, Lay={r['搬运重排算子数']:2d}) | "
             f"Tr={ko['Transpose']:2d} Sig={ko['Sigmoid']:1d} Tanh={ko['Tanh']:1d} Mul={ko['Mul']:2d} | "
-            f"FLOPs={r['FLOPs每秒_G']:.2f}G/s | W_uniq={r['唯一权重对齐字节_KB']:.0f}KB W_rd={r['无缓存权重读取每帧_KB']:.0f}KB | "
-            f"Peak={r['活跃张量峰值_KB']:.0f}KB State={r['DSP状态双向载荷_KB']:.0f}KB | err={r['31帧流式最大误差']:.2e}"
+            f"FLOPs={r['FLOPs每秒_G']:.2f}G/s | W_uniq={r['唯一权重对齐字节_KB']:6.1f}KB W_rd={r['无缓存权重读取每帧_KB']:6.1f}KB | "
+            f"Peak={r['活跃张量峰值_KB']:5.1f}KB State={r['DSP状态双向载荷_KB']:5.1f}KB | err={r['31帧流式最大误差']:.2e}"
         )
 
 

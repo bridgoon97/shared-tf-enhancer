@@ -38,12 +38,13 @@ class Tests(unittest.TestCase):
                 a,ss=m(x[...,:2],initial);b,ss=m(x[...,2:],ss)
                 torch.testing.assert_close(y,torch.cat((a,b),-1),atol=2e-6,rtol=2e-5)
                 torch.testing.assert_close(s,ss,atol=2e-6,rtol=2e-5)
-                deploy=FrameExport(fold_bn(m)); ss=initial; parts=[]
-                for t in range(7):
-                    y1,ss=deploy(x[...,t:t+1].reshape(1,2*mics,256,1),ss)
-                    parts.append(y1)
-                torch.testing.assert_close(y,torch.cat(parts,-1),atol=3e-6,rtol=3e-5)
-                torch.testing.assert_close(s,ss,atol=3e-6,rtol=3e-5)
+                for unfold_gru in (False, True):
+                    deploy=FrameExport(fold_bn(m), unfold_gru=unfold_gru); ss=initial; parts=[]
+                    for t in range(7):
+                        y1,ss=deploy(x[...,t:t+1].reshape(1,2*mics,256,1),ss)
+                        parts.append(y1)
+                    torch.testing.assert_close(y,torch.cat(parts,-1),atol=3e-6,rtol=3e-5)
+                    torch.testing.assert_close(s,ss,atol=3e-6,rtol=3e-5)
                 future=x.clone();future[...,3:]=torch.randn_like(future[...,3:])*10
                 yy,_=m(future,initial)
                 torch.testing.assert_close(y[...,:3],yy[...,:3],atol=0,rtol=0)

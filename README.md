@@ -12,7 +12,7 @@
 | `shared_tf_enhancer_v5/` | V5 104K 内存预算版 | — | — | — | — | 轻量化主干 |
 | `shared_tf_enhancer_v5_mask/` | V5 掩码版（ERB144 / U2 ERB152） | — | — | — | — | 频带扩展对照 |
 | `shared_tf_enhancer_v6_linmask/` | V6 线性无界乘性掩码（ABCD 四块） | 286,403 | 0.91 MB | 4.07 G | 223 | 低频线性复数掩码 + 高频 32 带实掩码 |
-| `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 186 | 新增 `HarmonicHybridLoss`（含零点梯度解劫持）与 `HarmonicGANLoss` |
+| `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 152 | 默认保留原生 `GRU`（`seq_len=1` 不拆开，`--unfold-gru` 可回退旧版）；含 `HarmonicHybridLoss` 与 `HarmonicGANLoss` |
 | `shared_tf_enhancer_v8_convglobal/` | V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头） | 1,119,107 | 1.82 MB | 5.25 G | 232 | 2 路输入 `[Mic, VPU]`，零 `seq_len>1` GRU，状态 `80.0 KiB` |
 | `shared_tf_enhancer_v9_trimic/` | **V9 TriMic（基于 V7 主干，3 路 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合）** | **286,886** | **0.91 MB** | **4.07 G** | **216** | 守住 V7 1.0 MB / 10 ms 算力边界；新增 FF SNR 门控复谱、独立 IF、STFT 自一致性、CMVN log-Mel 与三档堵孔增强开关 |
 
@@ -35,7 +35,7 @@
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
-- `npu_probes/onnx/P0–P7`：`8` 张随机初始化单帧静态 ONNX（覆盖 V7 基线、零重训图精简、V8 `1.82M`、2 块浅宽 `Conv` / 零转置 `MatMul` / 纯 Cube 因果卷积、以及 `ABAB`/`AABB` 权重复用宽版）。
+- `npu_probes/onnx/P0, P0b, P1–P7`：`9` 张随机初始化单帧静态 ONNX。除 `P0` 保留旧版手拆 GRU 作参照外，其余含 GRU 探针（`P0b`、`P1`、`P2`、`P3`、`P4`、`P6`、`P7`）全部采用原生 ONNX `GRU`（`seq_len=1, batch=160`）。
 - `npu_probes/静态资源审计对比表.md` 与 `npu_probes/编译部门测试清单.md`：静态算子拆账、A/B 对照矩阵与回填模板。
 - `npu_probes/scripts/export_probes.py`：探针导出、31 帧 ORT 流式校验及 `ShallowTConvEnhancer` / `ShallowMatMulEnhancer` 参考实现。
 

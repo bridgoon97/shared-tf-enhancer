@@ -114,8 +114,9 @@ class MappingTests(unittest.TestCase):
         graph = onnx.load(path).graph
         operators = [n.op_type for n in graph.node]
         self.assertFalse(set(operators) & {"Loop", "Scan", "Clip", "BatchNormalization", "LayerNormalization"})
-        self.assertEqual(operators.count("Sigmoid"), 8)
-        self.assertEqual(operators.count("Tanh"), 4)
+        self.assertEqual(operators.count("GRU"), len(Config().pattern))
+        self.assertEqual(operators.count("Sigmoid"), 0)
+        self.assertEqual(operators.count("Tanh"), 0)
         r = audit(path, Config())
         self.assertTrue(r["规划内存预算通过"])
         recorded = json.loads((folder / "资源预算.json").read_text())
