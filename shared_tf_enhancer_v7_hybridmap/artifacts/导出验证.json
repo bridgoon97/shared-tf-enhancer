@@ -2,6 +2,7 @@
   "权重来源": "随机初始化，仅验证结构与数值",
   "架构": "V7HybridMap",
   "GRU导出模式": "原生GRU(seq_len=1,不拆开)",
+  "图精简": "opt1/2/3(ERB零转置+折scale+freq_Gemm)+置空4个未用GRU_Y",
   "配置": {
     "num_mics": 2,
     "reference_mic": 0,
@@ -27,7 +28,7 @@
     "state_storage": "dsp_owned",
     "other_runtime_reserve_bytes": 0
   },
-  "ONNX节点数": 152,
+  "ONNX节点数": 136,
   "输入": {
     "spec_frame": [
       1,

@@ -227,8 +227,8 @@ python -m shared_tf_enhancer_v7_hybridmap.export_onnx
 python -m unittest shared_tf_enhancer_v7_hybridmap.test_model shared_tf_enhancer_v7_hybridmap.test_mapping shared_tf_enhancer_v7_hybridmap.test_losses -v
 ```
 
-导出器默认保留原生 ONNX `GRU` 算子（`seq_len=1, batch=160`，不拆开门控，匹配芯片后端融合加速）。
-如果需要回退旧版手展开 GRU 门，就传 `--unfold-gru`。
+导出器默认保留原生 ONNX `GRU` 算子（`seq_len=1, batch=160`，不拆开门控），并默认开启 `opt1/2/3` 图精简（ERB 零转置、折叠残差 `0.5` 缩放、`freq` 支路 `Gemm` 化）与置空未消费的 `GRU` `output[0]`。
+如果需要回退旧版手展开 GRU 门，就传 `--unfold-gru`；如果需要关闭 `opt2/3`，就传 `--no-opt`。
 导出器默认使用固定随机初始化。
 如果要导出训练权重，就传 `--checkpoint`。
 checkpoint须包含三个字段：
@@ -252,17 +252,17 @@ checkpoint须包含三个字段：
 
 可训练参数为291,011。
 BN折叠后参数为286,403。
-随机初始化单帧图（默认原生 GRU）包含152个节点（`4` 个原生 `GRU`，`0` 个零散 `Sigmoid/Tanh`）。
+随机初始化单帧图（默认原生 GRU + `opt1/2/3`）包含136个节点（`4` 个原生 `GRU`、`8` 个 `Gemm`、`1` 个 `Mul`、`0` 个零散 `Sigmoid/Tanh`）。
 31帧连续状态导出误差为1.19e-7。
 
-V7的16项原CPU测试通过（含默认原生 GRU 与 `unfold_gru=True` 双路径等价校验）。
+V7的16项原CPU测试通过（含原生 GRU+`opt1/2/3`、原生 GRU 与 `unfold_gru=True` 三路径等价校验）。
 V7新增18项谐波损失与判别器CPU测试通过（`test_losses.py`）。
 V6的22项回归测试通过。
 
 CPU数值测试使用固定随机种子。
 测试没有使用用户音频。
 
-规划总内存为898,612 B。
-距离1,000,000 B预算还剩101,388 B。
+规划总内存为897,588 B。
+距离1,000,000 B预算还剩102,412 B。
 该数字包含旧图319,028 B指令/task预留。
 该数字不是芯片编译后的内存占用。

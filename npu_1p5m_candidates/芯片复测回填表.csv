@@ -1,0 +1,4 @@
+﻿编号,ONNX文件名,定律预测_ms,芯片实测_ms,实测totalcycle,实测mte_bound_cycle,实测cubevec_bound_cycle,是否出现GRU_y_TD,实测总SRAM_KB,备注
+V7_opt,V7_opt_native_gru.onnx,8.05,,,,,,,
+S2,S2_1p5m_2blk_2glb_lh.onnx,6.66,,,,,,,
+S4,S4_1p5m_3blk_1glb_lh.onnx,7.64,,,,,,,

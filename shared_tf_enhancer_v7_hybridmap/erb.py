@@ -50,6 +50,10 @@ class ERBTransform(nn.Module):
             raise ValueError("ERB 输入频点数不匹配")
         low, high = x[..., :self.low_bins, :], x[..., self.low_bins:, :]
         lead, bins, frames = high.shape[:-2], high.shape[-2], high.shape[-1]
+        if frames == 1:
+            # 单帧部署零转置路径（opt1）：尾维为 1，直接 Reshape 为 [-1, bins] 做矩阵乘。
+            out = F.linear(high.reshape(-1, bins), self.analysis_matrix).reshape(*lead, -1, 1)
+            return torch.cat((low, out), dim=-2)
         flat = high.transpose(-1, -2).reshape(-1, bins)
         out = F.linear(flat, self.analysis_matrix).reshape(*lead, frames, -1)
         return torch.cat((low, out.transpose(-1, -2)), dim=-2)

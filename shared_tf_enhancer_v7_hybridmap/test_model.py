@@ -38,8 +38,9 @@ class Tests(unittest.TestCase):
                 a,ss=m(x[...,:2],initial);b,ss=m(x[...,2:],ss)
                 torch.testing.assert_close(y,torch.cat((a,b),-1),atol=2e-6,rtol=2e-5)
                 torch.testing.assert_close(s,ss,atol=2e-6,rtol=2e-5)
-                for unfold_gru in (False, True):
-                    deploy=FrameExport(fold_bn(m), unfold_gru=unfold_gru); ss=initial; parts=[]
+                for unfold_gru, opt in ((False, True), (False, False), (True, False)):
+                    folded=fold_bn(m, fold_scale=opt)
+                    deploy=FrameExport(folded, unfold_gru=unfold_gru, use_freq_gemm=opt); ss=initial; parts=[]
                     for t in range(7):
                         y1,ss=deploy(x[...,t:t+1].reshape(1,2*mics,256,1),ss)
                         parts.append(y1)

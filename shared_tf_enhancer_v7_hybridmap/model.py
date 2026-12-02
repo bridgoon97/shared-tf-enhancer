@@ -154,13 +154,24 @@ class Block(nn.Module):
         return z + self.scale*self.proj(new_h), new_h
 
 
-    def frame_native_gru(self, z, h0):
+    def frame_native_gru(self, z, h0, use_freq_gemm=False):
         """单帧原生 nn.GRU 路径（seq_len=1, batch=F），不拆开 GRU 算子。
 
         h0 形状为 [1, F, hidden_dim]，与 ONNX GRU 原生布局一致。
-        返回 (更新后的 z [1, C, F, 1], new_h [1, hidden_dim, F, 1])。
+        use_freq_gemm=True 时将 freq 支路 1×1 Conv 改写为零转置 2D Gemm（opt3），
+        消除每块 2 次 freq Transpose。
         """
-        z = self.spatial(z)
+        if use_freq_gemm:
+            _, d, f, _ = z.shape
+            c1, c2 = self.freq[0], self.freq[3]
+            zf = z.reshape(d, f)
+            zf = F.relu(F.linear(zf, c1.weight[:, :, 0, 0], c1.bias))
+            zf = F.linear(zf, c2.weight[:, :, 0, 0], c2.bias).reshape(1, d, f, 1)
+            z = z + zf if self.scale == 1.0 else z + self.scale * zf
+            zc = self.channel(z)
+            z = z + zc if self.scale == 1.0 else z + self.scale * zc
+        else:
+            z = self.spatial(z)
         v = self.time_norm(z)
         _, d, f, _ = v.shape
         x_in = v.reshape(1, d, f).transpose(1, 2)  # [seq=1, batch=F, C]
@@ -171,7 +182,8 @@ class Block(nn.Module):
         finally:
             self.gru.batch_first = prev_bf
         new_h = hn.transpose(1, 2).reshape(1, self.gru.hidden_size, f, 1)
-        return z + self.scale * self.proj(new_h), new_h
+        zp = self.proj(new_h)
+        return (z + zp if self.scale == 1.0 else z + self.scale * zp), new_h
 
 
 class SharedTFEnhancerV7HybridMap(nn.Module):
@@ -198,6 +210,9 @@ class SharedTFEnhancerV7HybridMap(nn.Module):
     def expand_high_gain(self, band_gain):
         # 按非负且每行和为1的 synthesis 矩阵插值：带内增益是凸组合，
         # 常增益展开后逐 bin 精确等于该增益（高频抑制可达性的来源）。
+        if band_gain.shape[-1] == 1:
+            lead, bands = band_gain.shape[:-2], band_gain.shape[-2]
+            return F.linear(band_gain.reshape(-1, bands), self.erb.synthesis_matrix).reshape(*lead, -1, 1)
         return F.linear(band_gain.transpose(-1,-2),self.erb.synthesis_matrix).transpose(-1,-2)
 
     def output_spectrum(self, z, ref):
@@ -269,14 +284,15 @@ class FrameExport(nn.Module):
     状态为【单一张量】 [1,H*depth,F,1]：每帧只需 1 次状态入 + 1 次状态出的 DMA，
     整图共 2 入 2 出 = 4 次传输。
     默认 unfold_gru=False：保留原生 ONNX GRU 算子（seq_len=1, batch=F），
-    避免拆开 GRU 破坏芯片后端融合加速；传入 unfold_gru=True 可回退旧版手展开图。
+    避免拆开 GRU 破坏芯片后端融合加速；use_freq_gemm=True 时启用 opt3 零转置 Gemm。
     """
-    def __init__(self, model, unfold_gru=False):
+    def __init__(self, model, unfold_gru=False, use_freq_gemm=False):
         super().__init__()
         if model.training or any(isinstance(m,nn.BatchNorm2d) for m in model.modules()):
             raise ValueError("部署适配器仅接受 eval 且已折叠 BN 的模型")
         self.model = model
         self.unfold_gru = bool(unfold_gru)
+        self.use_freq_gemm = bool(use_freq_gemm)
 
     def forward(self, x, state):
         m = self.model
@@ -296,20 +312,22 @@ class FrameExport(nn.Module):
             depth = len(c.pattern)
             h_list = state.reshape(depth, c.hidden_dim, c.num_freqs).transpose(1, 2).split(1, dim=0)
             for key, h0 in zip(c.pattern, h_list):
-                z, part = m.blocks[key].frame_native_gru(z, h0)
+                z, part = m.blocks[key].frame_native_gru(z, h0, use_freq_gemm=self.use_freq_gemm)
                 out.append(part)
         y, _ = m.output_spectrum(z,ref)
         return y, torch.cat(out, dim=1)
 
 
 
-def fold_bn(model):
+def fold_bn(model, fold_scale=False):
     """把所有 BN 折进相邻的线性算子，使交付图里不剩任何归一化算子。
 
     freq/channel 支路的 BN 紧跟卷积，向前折叠。
     time_norm 的 BN 前面是残差加法、无法向前折；但推理期它是逐通道仿射
     y = a·x + b，可向后吸收进 GRU 的输入投影：
         W_ih(a·x + b) + b_ih = (W_ih·a)·x + (b_ih + W_ih·b)
+    fold_scale=True 时同时将残差系数 residual_scale (0.5) 吸收进末层卷积（opt2），
+    消除部署图中的 12 个残差 Mul 节点。
     """
     if model.training:
         raise ValueError("BN 折叠前必须 eval")
@@ -329,6 +347,14 @@ def fold_bn(model):
                 block.gru.bias_ih_l0 += weight@shift     # 必须在缩放 weight 之前
                 weight.mul_(scale)
             block.time_norm = nn.Identity()
+        if fold_scale and block.scale != 1.0:
+            s = block.scale
+            with torch.no_grad():
+                for conv in (block.freq[3], block.channel[3], block.proj):
+                    conv.weight.mul_(s)
+                    if conv.bias is not None:
+                        conv.bias.mul_(s)
+            block.scale = 1.0
     return result
 
 

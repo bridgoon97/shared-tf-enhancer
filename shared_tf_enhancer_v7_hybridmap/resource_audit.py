@@ -43,14 +43,16 @@ def audit(path,c):
         # 浮点数据流按 FP16，两字节；不因 INT8 潜力缩小本次预算。
         return align(max(1,elements(shape))*2,512)
 
-    # 卷积/矩阵乘/GRU 的滤波器按部署 dtype 计；bias 与整型常量单列。
+    # 卷积/矩阵乘/Gemm/GRU 的滤波器按部署 dtype 计；bias 与整型常量单列。
     # GRU 输入顺序：0=X, 1=W(filter), 2=R(filter), 3=B(bias, 2D [dir,6H])。
-    filters={x for n in graph.node if n.op_type in ("Conv","MatMul")
+    filters={x for n in graph.node if n.op_type in ("Conv","MatMul","Gemm")
              for x in n.input[1:2] if x in constants}
     filters.update(x for n in graph.node if n.op_type=="GRU"
                    for x in n.input[1:3] if x in constants)
     gru_biases={x for n in graph.node if n.op_type=="GRU"
                 for x in n.input[3:4] if x in constants}
+    gemm_transb={n.input[1]: bool({a.name:onnx.helper.get_attribute_value(a) for a in n.attribute}.get("transB",0))
+                 for n in graph.node if n.op_type=="Gemm" and len(n.input)>1}
     weights={}; dequant=0
     for name,array in constants.items():
         key=id(array)
@@ -72,13 +74,16 @@ def audit(path,c):
         def _out_ch(name):
             s=shapes[name]
             if len(s)==3: return s[0]*s[1]   # GRU W/R: [num_dir, 3H, in_dim]
-            return s[0] if len(s)==4 else s[-1]
+            if len(s)==4: return s[0]        # Conv: [Cout, Cin, kh, kw]
+            if name in gemm_transb and gemm_transb[name]: return s[0]  # Gemm transB=1: [N, K]
+            return s[-1]                     # MatMul / Gemm transB=0: [K, N]
         channels=sum(_out_ch(name) for name in filters)
         dequant=align(channels*c.dequant_bytes_per_output_channel,512)
     flops=Counter(); copies=0
     for n in graph.node:
-        if all(o in constants for o in n.output): continue
-        shape=shapes[n.output[0]]; count=max(1,elements(shape))
+        outs=[o for o in n.output if o]
+        if not outs or all(o in constants for o in outs): continue
+        shape=shapes[outs[0]]; count=max(1,elements(shape))
         if n.op_type=="Conv":
             weight=shapes[n.input[1]]
             attrs={a.name:onnx.helper.get_attribute_value(a) for a in n.attribute}
@@ -92,6 +97,12 @@ def audit(path,c):
             a,b=shapes[n.input[0]],shapes[n.input[1]]
             batch=elements(np.broadcast_shapes(tuple(a[:-2]),tuple(b[:-2])))
             flops["矩阵乘_KN16对齐_M不对齐"]+=2*batch*a[-2]*align(a[-1],16)*align(b[-1],16)
+        elif n.op_type=="Gemm":
+            attrs={a.name:onnx.helper.get_attribute_value(a) for a in n.attribute}
+            a,b=shapes[n.input[0]],shapes[n.input[1]]
+            m,k=(a[1],a[0]) if attrs.get("transA",0) else (a[0],a[1])
+            n_dim=b[0] if attrs.get("transB",0) else b[1]
+            flops["Gemm_KN16对齐_M不对齐"]+=2*m*align(k,16)*align(n_dim,16)
         elif n.op_type=="GRU":
             # ONNX GRU: X=[seq,batch,I], W=[dir,3H,I], R=[dir,3H,H]
             x_s,w_s,r_s=shapes[n.input[0]],shapes[n.input[1]],shapes[n.input[2]]
@@ -118,7 +129,7 @@ def audit(path,c):
     live={i:storage(i) for i in inputs}; peak=sum(live.values()); peak_node="输入"
     for n in graph.node:
         for o in n.output:
-            if o not in constants: live[o]=storage(o)
+            if o and o not in constants: live[o]=storage(o)
         size=sum(live.values())
         if size>peak: peak,peak_node=size,n.name
         for i in n.input:
@@ -126,7 +137,7 @@ def audit(path,c):
                 uses[i]-=1
                 if uses[i]==0: live.pop(i,None)
         for o in n.output:
-            if uses[o]==0: live.pop(o,None)
+            if o and uses[o]==0: live.pop(o,None)
     weights_total=sum(weights.values())+dequant
     # 输入/状态由调用方持有：即使图中已消费仍保留；输出也预留独立目标缓冲。
     # 和活跃张量有重复计算，作为不依赖原地重用的保守余量。
