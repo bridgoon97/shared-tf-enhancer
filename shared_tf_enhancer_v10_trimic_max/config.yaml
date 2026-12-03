@@ -1,0 +1,37 @@
+# V10 TriMic-Max 默认上限配置（V10-B）：~1.8 MB 内存 + ~10 ms (64 MHz)
+# 输入/输出沿用 V9（3 路 [FF, FB, VPU] + 4-8 kHz 双麦复融合），头尾 Conv 升级为因果 k_t=3（看 t-2, t-1, t）。
+num_mics: 3
+reference_mic: 0
+high_fusion_mode: dual_complex
+high_mic_indices: [0, 1]
+num_freqs: 160
+low_bins: 128
+high_bands: 32
+initial_gain: 0.3
+dim: 32
+hidden_dim: 32
+freq_rank: 256
+channel_hidden: 160
+pattern: ABC
+use_time_proj: false
+global_after_blocks: [0, 2]
+global_proj_dim: 16
+global_dim: 64
+global_hidden: 128
+low_head_freq_rank: 256
+low_head_kernel: 3
+encoder_time_kernel: 3
+channel_time_kernel: 1
+head_time_kernel: 3
+residual_scale: 0.5
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+max_flops_per_second: 6000000000
+max_memory_bytes: 1850000
+instruction_task_reserve_bytes: 319028
+weight_bytes_per_element: 1
+dequant_bytes_per_output_channel: 8
+bias_bytes_per_element: 4
+state_storage: dsp_owned
+other_runtime_reserve_bytes: 0

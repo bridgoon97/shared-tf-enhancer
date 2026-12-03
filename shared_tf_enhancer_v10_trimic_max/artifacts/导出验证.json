@@ -1,0 +1,73 @@
+{
+  "权重来源": "随机初始化，仅验证结构与数值",
+  "架构": "V10TriMicMax",
+  "GRU导出模式": "原生GRU(seq_len=1,不拆开)",
+  "图精简": "opt1/2/3+置空3个未用GRU_Y",
+  "配置": {
+    "num_mics": 3,
+    "reference_mic": 0,
+    "high_fusion_mode": "dual_complex",
+    "high_mic_indices": [
+      0,
+      1
+    ],
+    "num_freqs": 160,
+    "low_bins": 128,
+    "high_bands": 32,
+    "initial_gain": 0.3,
+    "dim": 32,
+    "hidden_dim": 32,
+    "freq_rank": 256,
+    "channel_hidden": 160,
+    "pattern": "ABC",
+    "use_time_proj": false,
+    "global_after_blocks": [
+      0,
+      2
+    ],
+    "global_proj_dim": 16,
+    "global_dim": 64,
+    "global_hidden": 128,
+    "low_head_freq_rank": 256,
+    "low_head_kernel": 3,
+    "encoder_time_kernel": 3,
+    "channel_time_kernel": 1,
+    "head_time_kernel": 3,
+    "residual_scale": 0.5,
+    "sample_rate": 16000,
+    "hop_length": 160,
+    "norm_eps": 1e-05,
+    "max_flops_per_second": 6000000000,
+    "max_memory_bytes": 1850000,
+    "instruction_task_reserve_bytes": 319028,
+    "weight_bytes_per_element": 1,
+    "dequant_bytes_per_output_channel": 8,
+    "bias_bytes_per_element": 4,
+    "state_storage": "dsp_owned",
+    "other_runtime_reserve_bytes": 0
+  },
+  "状态分段通道": {
+    "gru": 96,
+    "encoder": 12,
+    "channel": 0,
+    "head": 64
+  },
+  "ONNX节点数": 206,
+  "输入": {
+    "spec_frame": [
+      1,
+      6,
+      256,
+      1
+    ],
+    "state": [
+      1,
+      172,
+      160,
+      1
+    ]
+  },
+  "输出最大绝对误差": 1.1324882507324219e-06,
+  "状态最大绝对误差": 7.152557373046875e-07,
+  "验证": "31 帧连续状态反馈（含因果 k_t=3 历史缓存与 GRU 状态）对比整段前向通过；无动态 shape"
+}
