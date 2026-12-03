@@ -8,6 +8,7 @@ from .losses import (
     HarmonicHybridLossConfig,
     MappingSpectralLoss,
     spec_to_waveform,
+    tri_mic_s1b_loss_config,
     tri_mic_stage1_loss_config,
 )
 from .model import SharedTFEnhancerV9TriMic
@@ -77,17 +78,9 @@ class TriMicLossTests(unittest.TestCase):
         self.assertGreater((pred_nz.grad * pred_nz).sum().item(), 0.0)
 
     def test_ff_snr_gate_relaxes_complex_and_gd_at_low_snr_while_keeping_if_active(self):
-        """FF 低信噪比时绝对复谱与 GD 应自动衰减至近零，但 IF 保持全强度不衰减。"""
-        wav = _harmonic_signal(seconds=0.35).unsqueeze(0)
+        """FF 低信噪比时活跃区绝对复谱与 GD 应自动衰减至近零，但 IF 保持全强度不衰减。"""
+        wav = _harmonic_signal(seconds=0.35, num_harmonics=25).unsqueeze(0)
         ref = _wav_to_spec_nodc(wav, center=False)
-        # 构造在 0-4k 同时破坏绝对相位与帧间相位连续性的坏预测
-        bad = ref.clone()
-        bad[:, :, :128, 1::2] = -bad[:, :, :128, 1::2]
-        # 加入随频率旋转的相位扰动以触发 GD 误差
-        bins = torch.arange(128, dtype=ref.dtype)[None, :, None]
-        rot = 0.15 * bins
-        c_bad = torch.complex(bad[:, 0, :128], bad[:, 1, :128]) * torch.exp(1j * rot)
-        bad[:, 0, :128], bad[:, 1, :128] = c_bad.real, c_bad.imag
 
         cfg = HarmonicHybridLossConfig(
             low_complex_weight=0.35,
@@ -103,17 +96,32 @@ class TriMicLossTests(unittest.TestCase):
             if_weight=0.2,
             gd_weight=0.2,
             snr_gate_enabled=True,
+            snr_gate_active_only=True,
             snr_gate_center_db=0.0,
             snr_gate_scale_db=3.0,
             snr_gate_apply_to_gd=True,
         )
         criterion = HarmonicHybridLoss(cfg)
+        _, _, ref_pow = criterion._compress(ref / cfg.scale_floor)
+        active, _, _, _ = criterion._build_activity_masks(ref_pow)
+        # 仅在 0-4k 活跃语音点施加相位翻转与频域相移（模拟靠 FB 重建时的绝对相位差）
+        bad = ref.clone()
+        flipped = ref.clone()
+        flipped[:, :, :128, 1::2] = -flipped[:, :, :128, 1::2]
+        bins = torch.arange(128, dtype=ref.dtype)[None, :, None]
+        rot = 0.15 * bins
+        c_flip = torch.complex(flipped[:, 0, :128], flipped[:, 1, :128]) * torch.exp(1j * rot)
+        flipped[:, 0, :128], flipped[:, 1, :128] = c_flip.real, c_flip.imag
+        bad[:, :, :128] = torch.where(active[:, None, :128], flipped[:, :, :128], ref[:, :, :128])
+
         _, parts_hi = criterion(bad, ref, ff_snr_db=torch.tensor([20.0]))
         _, parts_lo = criterion(bad, ref, ff_snr_db=torch.tensor([-20.0]))
 
         self.assertGreater(parts_hi["FF门控均值"].item(), 0.99)
         self.assertLess(parts_lo["FF门控均值"].item(), 0.002)
-        # 低 SNR 时绝对复谱与 GD 应相对高 SNR 衰减超过 100 倍
+        self.assertGreater(parts_hi["活跃区FF门控均值"].item(), 0.99)
+        self.assertLess(parts_lo["活跃区FF门控均值"].item(), 0.002)
+        # 活跃区低 SNR 时绝对复谱与 GD 应相对高 SNR 衰减超过 100 倍
         self.assertGreater(parts_hi["低频复谱"].item(), 0.05)
         self.assertLess(parts_lo["低频复谱"].item(), parts_hi["低频复谱"].item() * 0.01)
         self.assertGreater(parts_hi["群延迟GD"].item(), 0.01)
@@ -125,6 +133,90 @@ class TriMicLossTests(unittest.TestCase):
         # 未提供 ff_snr_db 也未提供 ff_noisy 时必须显式报错
         with self.assertRaisesRegex(ValueError, "ff_snr_db"):
             criterion(bad, ref)
+
+    def test_active_only_gate_preserves_full_complex_suppression_on_pure_noise_and_valleys(self):
+        """修复验证：纯噪段、静音帧与谐波谷底复谱门控恒为 1.0，不因 FF 低信噪比失效。"""
+        base_kwargs = dict(
+            low_complex_weight=0.35,
+            mid_complex_weight=0.08,
+            high_complex_weight=0.0,
+            magnitude_weight=0.0,
+            lin_mag_weight=0.0,
+            leak_topk_weight=0.0,
+            delta_mag_weight=0.0,
+            mr_mag_weight=0.0,
+            mr_sc_weight=0.0,
+            phase_deriv_weight=0.0,
+            if_weight=0.0,
+            gd_weight=0.0,
+            snr_gate_center_db=0.0,
+            snr_gate_scale_db=3.0,
+        )
+        crit_ungated = HarmonicHybridLoss(HarmonicHybridLossConfig(snr_gate_enabled=False, **base_kwargs))
+        crit_fixed = HarmonicHybridLoss(
+            HarmonicHybridLossConfig(snr_gate_enabled=True, snr_gate_active_only=True, **base_kwargs)
+        )
+        crit_legacy = HarmonicHybridLoss(
+            HarmonicHybridLossConfig(snr_gate_enabled=True, snr_gate_active_only=False, **base_kwargs)
+        )
+
+        # 1) 纯噪零目标：新门控下 lc_low 与未门控逐位一致，旧门控则会衰减到接近 0
+        pred_pure = torch.full((1, 2, 256, 12), 0.2)
+        zero_ref = torch.zeros_like(pred_pure)
+        noisy_ff = torch.randn_like(pred_pure) * 0.5
+        _, p_ungated = crit_ungated(pred_pure, zero_ref)
+        _, p_fixed = crit_fixed(pred_pure, zero_ref, ff_noisy=noisy_ff)
+        _, p_legacy = crit_legacy(pred_pure, zero_ref, ff_noisy=noisy_ff)
+        self.assertAlmostEqual(p_fixed["复谱门控均值"].item(), 1.0, places=6)
+        self.assertAlmostEqual(p_fixed["低频复谱"].item(), p_ungated["低频复谱"].item(), places=6)
+        self.assertGreater(p_fixed["低频复谱"].item(), p_legacy["低频复谱"].item() * 100.0)
+
+        # 2) 有声帧内谐波谷底漏噪：即使 FF=-20 dB，谷底复谱压噪仍与未门控完全一致
+        wav = _harmonic_signal(seconds=0.35).unsqueeze(0)
+        ref = _wav_to_spec_nodc(wav, center=False)
+        _, _, ref_pow = crit_fixed._compress(ref / crit_fixed.config.scale_floor)
+        active, _, valley_bin, _ = crit_fixed._build_activity_masks(ref_pow)
+        self.assertTrue(bool(valley_bin[:, :128].any()))
+        valley_noise = torch.randn_like(ref) * 0.3 * valley_bin[:, None, :, :].to(ref.dtype)
+        pred_valley_leak = ref + valley_noise
+        _, pv_ungated = crit_ungated(pred_valley_leak, ref)
+        _, pv_fixed = crit_fixed(pred_valley_leak, ref, ff_snr_db=torch.tensor([-20.0]))
+        _, pv_legacy = crit_legacy(pred_valley_leak, ref, ff_snr_db=torch.tensor([-20.0]))
+        self.assertAlmostEqual(pv_fixed["低频复谱"].item(), pv_ungated["低频复谱"].item(), places=6)
+        self.assertGreater(pv_fixed["低频复谱"].item(), pv_legacy["低频复谱"].item() * 100.0)
+
+        # 3) 稀疏干净 0-4k 谐波语音（+40 dB）：活跃区FF门控均值接近 1.0，不被静音/谷底拖低
+        wav_full = _harmonic_signal(seconds=0.35, num_harmonics=25).unsqueeze(0)
+        ref_full = _wav_to_spec_nodc(wav_full, center=False)
+        clean_ff = ref_full + torch.randn_like(ref_full) * (ref_full.std() * 0.005)
+        _, p_clean = crit_fixed(ref_full, ref_full, ff_noisy=clean_ff)
+        self.assertGreater(p_clean["活跃区FF门控均值"].item(), 0.95)
+        self.assertGreater(p_clean["复谱门控均值"].item(), 0.98)
+
+    def test_tri_mic_s1b_preset_matches_s1b_core_and_disables_diluters(self):
+        cfg = tri_mic_s1b_loss_config()
+        self.assertEqual(cfg, tri_mic_stage1_loss_config())
+        self.assertAlmostEqual(cfg.low_complex_weight, 0.35)
+        self.assertAlmostEqual(cfg.mid_complex_weight, 0.08)
+        self.assertAlmostEqual(cfg.high_complex_weight, 0.0)
+        self.assertAlmostEqual(cfg.magnitude_weight, 0.7)
+        self.assertAlmostEqual(cfg.harmonic_band_weight, 1.5)
+        self.assertAlmostEqual(cfg.mr_mag_weight, 0.6)
+        self.assertAlmostEqual(cfg.if_weight, 0.15)
+        self.assertAlmostEqual(cfg.gd_weight, 0.03)
+        self.assertTrue(cfg.snr_gate_enabled)
+        self.assertTrue(cfg.snr_gate_active_only)
+        self.assertAlmostEqual(cfg.snr_gate_center_db, 0.0)
+        self.assertAlmostEqual(cfg.snr_gate_scale_db, 3.0)
+        self.assertAlmostEqual(cfg.stft_consistency_weight, 0.0)
+        self.assertAlmostEqual(cfg.cmvn_mel_weight, 0.0)
+        self.assertAlmostEqual(cfg.lin_mag_weight, 0.0)
+        self.assertAlmostEqual(cfg.mr_sc_weight, 0.0)
+        self.assertAlmostEqual(cfg.delta_mag_weight, 0.0)
+        self.assertAlmostEqual(cfg.leak_topk_weight, 0.0)
+        self.assertAlmostEqual(cfg.high_band_weight, 1.0)
+        self.assertAlmostEqual(cfg.high_under_est_weight, 1.0)
+        self.assertAlmostEqual(cfg.silent_frame_over_est_weight, 1.0)
 
     def test_ff_noisy_auto_snr_estimation_distinguishes_clean_and_windy_ff(self):
         # 构造宽带全频段活跃目标谱，测试 256 频点自动 SNR 估计

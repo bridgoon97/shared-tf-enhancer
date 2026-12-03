@@ -4,6 +4,7 @@ from .losses import (
     HarmonicHybridLossConfig,
     MappingSpectralLoss,
     spec_to_waveform,
+    tri_mic_s1b_loss_config,
     tri_mic_stage1_loss_config,
 )
 from .augment import BlockageAugmentConfig, TriMicBlockageAugment

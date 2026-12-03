@@ -78,8 +78,8 @@ class MappingTests(unittest.TestCase):
             generator=gen,
         )
         self.assertTrue(all(math.isfinite(v) for v in stats.values()))
-        self.assertIn("STFT自一致性", stats)
-        self.assertIn("CMVN_Mel", stats)
+        self.assertIn("活跃区FF门控均值", stats)
+        self.assertIn("复谱门控均值", stats)
         self.assertIn("FF门控均值", stats)
         self.assertGreater((model.low_head.weight.detach() - before_low).abs().max().item(), 0)
         self.assertGreater((model.high_head.weight.detach() - before_high).abs().max().item(), 0)

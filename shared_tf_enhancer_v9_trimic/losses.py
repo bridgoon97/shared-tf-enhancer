@@ -197,8 +197,10 @@ class HarmonicHybridLossConfig:
     if_weight: Optional[float] = None
     gd_weight: Optional[float] = None
 
-    # FF 输入信噪比软门控：FF 强噪或堵孔时自动放松绝对复谱与 GD 约束，保留 IF 与自一致性。
+    # FF 输入信噪比软门控：FF 强噪或堵孔时自动放松活跃语音区的绝对复谱与 GD 约束；
+    # snr_gate_active_only=True 时，静音帧、纯噪段与谐波谷底强制保持复谱权重 1.0，不削弱压噪。
     snr_gate_enabled: bool = False
+    snr_gate_active_only: bool = True
     snr_gate_center_db: float = 0.0
     snr_gate_scale_db: float = 3.0
     snr_gate_apply_to_gd: bool = True
@@ -314,40 +316,51 @@ class HarmonicHybridLossConfig:
                 raise ValueError(f"多分辨率STFT参数不合法: {(n_fft, hop, win)}")
 
 
-def tri_mic_stage1_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
-    """V9 TriMic 阶段1冻结默认配置：FF SNR 门控复谱 + 独立 IF + STFT 自一致性 + CMVN log-Mel。"""
+def tri_mic_s1b_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
+    """V9 TriMic S1B 极简损失配置：100% 沿用 S1B 5 项核心权重 + 活跃区专属 FF SNR 门控与独立 IF。
+
+    与旧 S1 预设相比：
+    1. 启用 snr_gate_active_only=True，纯噪/静音/谐波谷底复谱门控恒为 1.0，恢复 S1B 低频与谷底压噪。
+    2. 恢复 S1B 原版 low_complex=0.35 / mid_complex=0.08，关闭 stft_consistency、cmvn_mel 与全部额外不对称项。
+    """
     return HarmonicHybridLossConfig(
         center=False,
         scale_floor=scale_floor,
         pure_noise_scale=pure_noise_scale,
         power_epsilon=1e-3,
         charbonnier_eps=2e-3,
-        low_complex_weight=0.25,
-        mid_complex_weight=0.03,
+        low_complex_weight=0.35,
+        mid_complex_weight=0.08,
         high_complex_weight=0.0,
         magnitude_weight=0.7,
         harmonic_band_weight=1.5,
-        high_band_weight=1.15,
-        lin_mag_weight=0.05,
+        high_band_weight=1.0,
+        lin_mag_weight=0.0,
         under_est_weight=1.0,
-        high_under_est_weight=1.25,
-        silent_frame_over_est_weight=1.2,
+        high_under_est_weight=1.0,
+        silent_frame_over_est_weight=1.0,
         valley_over_est_weight=1.0,
         leak_topk_weight=0.0,
-        delta_mag_weight=0.1,
+        delta_mag_weight=0.0,
         phase_deriv_weight=0.0,
-        if_weight=0.18,
+        if_weight=0.15,
         gd_weight=0.03,
         snr_gate_enabled=True,
+        snr_gate_active_only=True,
         snr_gate_center_db=0.0,
         snr_gate_scale_db=3.0,
         snr_gate_apply_to_gd=True,
-        stft_consistency_weight=0.15,
-        cmvn_mel_weight=0.15,
+        stft_consistency_weight=0.0,
+        cmvn_mel_weight=0.0,
         mr_mag_weight=0.6,
-        mr_sc_weight=0.05,
+        mr_sc_weight=0.0,
         mr_complex_weight=0.0,
     )
+
+
+def tri_mic_stage1_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
+    """兼容旧入口，直接返回修复后的 S1B 极简三路损失配置。"""
+    return tri_mic_s1b_loss_config(scale_floor=scale_floor, pure_noise_scale=pure_noise_scale)
 
 
 class HarmonicHybridLoss(nn.Module):
@@ -539,23 +552,27 @@ class HarmonicHybridLoss(nn.Module):
         pm_lin = self._linear_mag(pred_power)
         tm_lin = self._linear_mag(ref_power)
 
-        # 1. 分频段压缩复谱损失（启用 SNR 门控时按 FF 输入信噪比软加权，不除门控和以防退化）
+        # 活跃语音、帧级静音与分频段谷底标记（须先于复谱门控，保证非活跃区恒为 1.0 全力压噪）
+        active, silent_frame, valley_bin, _ = self._build_activity_masks(ref_power)
+        if c.snr_gate_enabled and c.snr_gate_active_only:
+            complex_gate = torch.where(active, ff_gate, torch.ones_like(ff_gate))
+        else:
+            complex_gate = ff_gate
+
+        # 1. 分频段压缩复谱损失（仅活跃语音点按 FF SNR 软门控，静音/纯噪/谷底保持 1.0）
         diff_c = self._complex_distance(pc - tc)  # [B, F, T]
-        lc_low = (diff_c[:, :c.low_complex_bins] * ff_gate[:, :c.low_complex_bins]).mean()
+        lc_low = (diff_c[:, :c.low_complex_bins] * complex_gate[:, :c.low_complex_bins]).mean()
         if c.low_bins > c.low_complex_bins:
             lc_mid = (
                 diff_c[:, c.low_complex_bins:c.low_bins]
-                * ff_gate[:, c.low_complex_bins:c.low_bins]
+                * complex_gate[:, c.low_complex_bins:c.low_bins]
             ).mean()
         else:
             lc_mid = pred_n.new_zeros(())
         if freq > c.low_bins:
-            lc_high = (diff_c[:, c.low_bins:] * ff_gate[:, c.low_bins:]).mean()
+            lc_high = (diff_c[:, c.low_bins:] * complex_gate[:, c.low_bins:]).mean()
         else:
             lc_high = pred_n.new_zeros(())
-
-        # 活跃语音、帧级静音与分频段谷底标记
-        active, silent_frame, valley_bin, _ = self._build_activity_masks(ref_power)
 
         asym = torch.ones_like(pm)
         over_mask = pm > tm
@@ -774,6 +791,12 @@ class HarmonicHybridLoss(nn.Module):
             + c.mr_sc_weight * l_mr_sc
             + c.mr_complex_weight * l_mr_c
         )
+        act_low_f = active[:, :c.low_bins].to(dtype)
+        act_low_count = act_low_f.sum()
+        if float(act_low_count.item()) > 0.0:
+            active_ff_gate_mean = (ff_gate[:, :c.low_bins] * act_low_f).sum() / act_low_count
+        else:
+            active_ff_gate_mean = ff_gate.new_zeros(())
         parts = {
             "低频复谱": lc_low.detach(),
             "中频复谱": lc_mid.detach(),
@@ -791,6 +814,8 @@ class HarmonicHybridLoss(nn.Module):
             "多分辨率SC": l_mr_sc.detach(),
             "多分辨率复谱": l_mr_c.detach(),
             "FF门控均值": ff_gate.mean().detach(),
+            "活跃区FF门控均值": active_ff_gate_mean.detach(),
+            "复谱门控均值": complex_gate[:, :c.low_bins].mean().detach(),
             "归一化尺度均值": scale.mean().detach(),
         }
         return total, parts
