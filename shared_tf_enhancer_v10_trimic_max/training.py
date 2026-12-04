@@ -1,4 +1,4 @@
-"""可嵌入现有训练脚本的 V9 TriMic 单步示例：支持可选堵孔增强与 FF SNR 自动门控。"""
+"""可嵌入现有训练脚本的 V9/V10 TriMic 单步示例：支持分频段双目标、可选堵孔增强与活跃区 SNR 门控。"""
 import inspect
 import torch
 
@@ -10,14 +10,31 @@ def _reject_bn_padding(inputs, lengths):
             raise ValueError("训练模式BN不屏蔽padding，请裁成相同有效帧数")
 
 
-def _call_criterion(criterion, prediction, target, lengths, normalization_scale, ff_snr_db, ff_noisy):
+def _call_criterion(
+    criterion, prediction, target, lengths, normalization_scale, ff_snr_db, gate_noisy, target_high
+):
     params = inspect.signature(criterion.forward).parameters
     kwargs = {}
     if "ff_snr_db" in params and ff_snr_db is not None:
         kwargs["ff_snr_db"] = ff_snr_db
-    if "ff_noisy" in params and ff_noisy is not None:
-        kwargs["ff_noisy"] = ff_noisy
+    if gate_noisy is not None:
+        if "gate_noisy" in params:
+            kwargs["gate_noisy"] = gate_noisy
+        elif "ff_noisy" in params:
+            kwargs["ff_noisy"] = gate_noisy
+    if "target_high" in params and target_high is not None:
+        kwargs["target_high"] = target_high
     return criterion(prediction, target, lengths, normalization_scale, **kwargs)
+
+
+def _resolve_gate_mic_index(model, target_high, gate_mic_index):
+    if gate_mic_index is not None:
+        return gate_mic_index
+    # 分频段双目标默认 target=S_FB（通道 1），门控通道自动切至 FB（1）；单目标沿用 reference_mic（0=FF）。
+    if target_high is not None:
+        high_mics = getattr(getattr(model, "config", None), "high_mic_indices", (0, 1))
+        return high_mics[1] if len(high_mics) >= 2 else 1
+    return getattr(getattr(model, "config", None), "reference_mic", 0)
 
 
 def train_step(
@@ -32,23 +49,21 @@ def train_step(
     ff_snr_db=None,
     augmentor=None,
     generator=None,
+    target_high=None,
+    gate_mic_index=None,
 ):
-    """inputs=[B,M,2,256,T]，target=[B,2,256,T]（干净 FF 复谱）。
-
-    当 augmentor 非空且 blockage_prob > 0 时，先对输入做三档单麦堵孔增强，
-    再以增强后的 FF 通道自动计算 FF SNR 门控（未显式传 ff_snr_db 时）。
-    """
+    """inputs=[B,M,2,256,T]，target=[B,2,256,T]（单目标为 S_FF；分频段模式为 S_FB 且 target_high=S_FF）。"""
     _reject_bn_padding(inputs, lengths)
     model.train()
     optimizer.zero_grad(set_to_none=True)
     aug_inputs = augmentor(inputs, generator=generator) if augmentor is not None else inputs
     prediction, _ = model(aug_inputs)
 
-    ref_idx = getattr(getattr(model, "config", None), "reference_mic", 0)
-    need_ff = bool(getattr(getattr(criterion, "config", None), "snr_gate_enabled", False))
-    ff_noisy = aug_inputs[:, ref_idx] if (need_ff and ff_snr_db is None) else None
+    need_gate = bool(getattr(getattr(criterion, "config", None), "snr_gate_enabled", False))
+    gate_idx = _resolve_gate_mic_index(model, target_high, gate_mic_index)
+    gate_noisy = aug_inputs[:, gate_idx] if (need_gate and ff_snr_db is None) else None
     loss, parts = _call_criterion(
-        criterion, prediction, target, lengths, normalization_scale, ff_snr_db, ff_noisy
+        criterion, prediction, target, lengths, normalization_scale, ff_snr_db, gate_noisy, target_high
     )
     if not torch.isfinite(loss):
         raise FloatingPointError("训练损失非有限，未更新参数")
@@ -80,6 +95,8 @@ def train_step_gan(
     ff_snr_db=None,
     augmentor=None,
     generator=None,
+    target_high=None,
+    gate_mic_index=None,
 ):
     """阶段2判别器微调单步：重建损失 + 静音门控 MPD/MRD 对抗与特征匹配损失。"""
     _reject_bn_padding(inputs, lengths)
@@ -112,11 +129,11 @@ def train_step_gan(
         for p in d_params:
             p.requires_grad_(False)
         optimizer_g.zero_grad(set_to_none=True)
-        ref_idx = getattr(getattr(model, "config", None), "reference_mic", 0)
-        need_ff = bool(getattr(getattr(criterion_rec, "config", None), "snr_gate_enabled", False))
-        ff_noisy = aug_inputs[:, ref_idx] if (need_ff and ff_snr_db is None) else None
+        need_gate = bool(getattr(getattr(criterion_rec, "config", None), "snr_gate_enabled", False))
+        gate_idx = _resolve_gate_mic_index(model, target_high, gate_mic_index)
+        gate_noisy = aug_inputs[:, gate_idx] if (need_gate and ff_snr_db is None) else None
         rec_loss, rec_parts = _call_criterion(
-            criterion_rec, prediction, target, lengths, normalization_scale, ff_snr_db, ff_noisy
+            criterion_rec, prediction, target, lengths, normalization_scale, ff_snr_db, gate_noisy, target_high
         )
         pred_wav, target_wav = gan_loss.spectra_to_waveforms(prediction, target)
         g_gan_loss, gan_parts = gan_loss.generator_loss(pred_wav, target_wav)

@@ -7,7 +7,7 @@
 1. **输入与输出沿用 V9 TriMic**
    - 输入固定 `3` 路复谱 `[FF, FB, VPU]`（`[B, 3, 2, 256, T]`），部署单帧为 `[1, 6, 256, 1]`。
    - `0–4 kHz`（低 `128` 点）直接预测复谱，`4–8 kHz`（高 `32` ERB 带）默认走双麦复数加权融合（`dual_complex`），保留 `single_real` 消融开关。
-   - 完整复用 V9 的 `losses.py`（FF 信噪比门控、独立 IF、STFT 自一致性、CMVN log-Mel）、`augment.py`（三档堵孔增强）与 `discriminators.py`。
+   - 完整复用 V9 的 `losses.py`（支持全带 `S_FF` 与分频段 `0–4 kHz S_FB + 4–8 kHz S_FF` 双目标、活跃区 SNR 门控与独立 IF）、`augment.py`（三档堵孔增强）与 `discriminators.py`。
 2. **因果时间卷积 `k_t=3`（看 `t-2, t-1, t`，零前视）**
    - 默认配置 `config.yaml`（`V10-B`）：将入口 `encoder` 升为 `Conv2d(6→32, (3, 3))`，将出口 `low_head.local_conv` 与 `high_head` 升为因果 `(3, 3)` 卷积，主干保留 `3` 层窄带原生 `GRU`（`ABC`）。
    - 备选配置 `config_all_kt3.yaml`（`V10-C`）：同时将 `2` 块主干（`AB`）内的 `channel[0]` 也升为因果 `Conv2d(32→160, (1, 3))`，全网卷积均看 `3` 帧。
@@ -44,7 +44,7 @@ python -m shared_tf_enhancer_v10_trimic_max.export_onnx \
   --config shared_tf_enhancer_v10_trimic_max/config_all_kt3.yaml \
   --out shared_tf_enhancer_v10_trimic_max/artifacts_all_kt3
 
-# 运行全套 20 项单元测试（模型因果、k_t=3 流式、双麦复融合、V9 损失与堵孔增强）
+# 运行全套 22 项单元测试（模型因果、k_t=3 流式、双麦复融合、分频段损失与堵孔增强）
 python -m unittest \
   shared_tf_enhancer_v10_trimic_max.test_model \
   shared_tf_enhancer_v10_trimic_max.test_mapping \

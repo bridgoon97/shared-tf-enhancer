@@ -9,6 +9,7 @@ from .losses import (
     MappingSpectralLoss,
     spec_to_waveform,
     tri_mic_s1b_loss_config,
+    tri_mic_split_band_loss_config,
     tri_mic_stage1_loss_config,
 )
 from .model import SharedTFEnhancerV10TriMicMax
@@ -318,6 +319,65 @@ class TriMicLossTests(unittest.TestCase):
         self.assertLess(l_eq.item(), 0.02)
         self.assertGreater(l_flat.item(), 0.3)
         self.assertGreater(l_flat.item(), l_eq.item() * 15.0)
+
+    def test_split_band_supervises_low_from_fb_and_high_from_ff_without_crossover_artifact(self):
+        """分频段双目标：0-3.5k 严格对齐 S_FB，4.5-8k 严格对齐 S_FF，过渡带平滑无相消。"""
+        wav_low = _harmonic_signal(seconds=0.40, f0=160.0, num_harmonics=20).unsqueeze(0)  # <= 3.2 kHz
+        t = torch.arange(wav_low.shape[-1], dtype=torch.float32) / 16000.0
+        wav_high = (0.3 * torch.sin(2.0 * math.pi * 5500.0 * t) + 0.25 * torch.sin(2.0 * math.pi * 6800.0 * t)).unsqueeze(0)
+        # S_FB：低频饱满、高频衰减 -26 dB；S_FF：低频反相且幅度减半、高频饱满
+        s_fb = _wav_to_spec_nodc(wav_low + 0.05 * wav_high, center=False)
+        s_ff = _wav_to_spec_nodc(-0.5 * wav_low + wav_high, center=False)
+        pred_ideal = _wav_to_spec_nodc(wav_low + wav_high, center=False)
+
+        cfg = tri_mic_split_band_loss_config()
+        criterion = HarmonicHybridLoss(cfg)
+        l_ideal, p_ideal = criterion(pred_ideal, s_fb, target_high=s_ff, gate_noisy=s_fb)
+        l_only_fb, p_only_fb = criterion(s_fb, s_fb, target_high=s_ff, gate_noisy=s_fb)
+        l_only_ff, p_only_ff = criterion(s_ff, s_fb, target_high=s_ff, gate_noisy=s_fb)
+
+        # 理想组合谱（低频跟 FB、高频跟 FF）必须远优于纯 FB 或纯 FF
+        self.assertLess(l_ideal.item(), 0.05)
+        self.assertGreater(l_only_fb.item(), l_ideal.item() * 5.0)
+        self.assertGreater(l_only_ff.item(), l_ideal.item() * 10.0)
+        # 纯 FB 缺高频 -> 幅度与多分辨率幅度均显著偏高
+        self.assertGreater(p_only_fb["压缩幅度"].item(), p_ideal["压缩幅度"].item() * 5.0)
+        self.assertGreater(p_only_fb["多分辨率幅度"].item(), p_ideal["多分辨率幅度"].item() * 3.0)
+        # 纯 FF 低频反相 -> 低频复谱显著偏高
+        self.assertGreater(p_only_ff["低频复谱"].item(), 0.1)
+        self.assertLess(p_ideal["低频复谱"].item(), 1e-3)
+
+    def test_split_band_fb_gate_and_train_step_defaults_to_fb_channel(self):
+        """分频段模式下 train_step 默认用通道 1（FB）计算门控：FF 强风噪时 FB 门控保持高，FB 堵孔时自动松开。"""
+        wav = _harmonic_signal(seconds=0.35, num_harmonics=25).unsqueeze(0)
+        s_fb = _wav_to_spec_nodc(wav, center=False)
+        s_ff = s_fb * 0.9
+        criterion = HarmonicHybridLoss(tri_mic_split_band_loss_config())
+
+        # 场景 A：FF 充满强风噪，FB 完好 -> 活跃区门控应接近 1.0
+        inputs_wind_ff = torch.stack((s_ff + torch.randn_like(s_ff) * 20.0, s_fb + torch.randn_like(s_fb) * 1e-3, s_fb), dim=1)
+        model = SharedTFEnhancerV10TriMicMax()
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        stats_wind = train_step(model, opt, criterion, inputs_wind_ff, s_fb, target_high=s_ff)
+        self.assertTrue(all(math.isfinite(v) for v in stats_wind.values()))
+        self.assertGreater(stats_wind["活跃区FF门控均值"], 0.95)
+
+        # 场景 B：FB 堵孔（衰减 -30 dB + 电底噪），FF 完好 -> 活跃区门控应自动落近 0（放开 0-4k 绝对相位以便 FF 重建）
+        clogged_fb = 0.03 * s_fb + torch.randn_like(s_fb) * (s_fb.std() * 2.0)
+        inputs_clog_fb = torch.stack((s_ff, clogged_fb, s_fb), dim=1)
+        stats_clog = train_step(model, opt, criterion, inputs_clog_fb, s_fb, target_high=s_ff)
+        self.assertTrue(all(math.isfinite(v) for v in stats_clog.values()))
+        self.assertLess(stats_clog["活跃区FF门控均值"], 0.05)
+
+        # 场景 B2：FB 数字置零（0.0），FF 完好 -> 活跃区门控必须精确落近 0（不误判为 0 dB / 0.5）
+        inputs_zero_fb = torch.stack((s_ff, torch.zeros_like(s_fb), s_fb), dim=1)
+        stats_zero = train_step(model, opt, criterion, inputs_zero_fb, s_fb, target_high=s_ff)
+        self.assertLess(stats_zero["活跃区FF门控均值"], 0.002)
+
+        # 场景 C：纯噪双零目标 -> 复谱门控恒为 1.0
+        zero = torch.zeros_like(s_fb)
+        _, p_pure = criterion(torch.full_like(zero, 0.1), zero, target_high=zero, gate_noisy=torch.randn_like(zero))
+        self.assertAlmostEqual(p_pure["复谱门控均值"].item(), 1.0, places=6)
 
     def test_train_step_gan_compatible_with_trimic_and_snr_gate(self):
         model = SharedTFEnhancerV10TriMicMax()

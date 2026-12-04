@@ -206,6 +206,10 @@ class HarmonicHybridLossConfig:
     snr_gate_apply_to_gd: bool = True
     snr_gate_eps: float = 1e-12
 
+    # 分频段双目标平滑过渡带（target=S_FB 负责低频，target_high=S_FF 负责高频，仅在幅度/功率域余弦平滑）
+    split_band_low_hz: float = 3500.0
+    split_band_high_hz: float = 4500.0
+
     # 零参考依赖 STFT 自一致性损失：压制跨麦过渡帧 OLA 相位跳变。
     stft_consistency_weight: float = 0.0
 
@@ -248,6 +252,7 @@ class HarmonicHybridLossConfig:
             self.leak_topk_weight, self.leak_topk_ratio, self.leak_cap,
             self.delta_mag_weight, self.phase_deriv_weight,
             self.snr_gate_center_db, self.snr_gate_scale_db, self.snr_gate_eps,
+            self.split_band_low_hz, self.split_band_high_hz,
             self.stft_consistency_weight, self.cmvn_mel_weight,
             self.cmvn_mel_fmin, self.cmvn_mel_fmax, self.cmvn_mel_eps,
             self.mr_mag_weight, self.mr_sc_weight, self.mr_complex_weight,
@@ -293,6 +298,8 @@ class HarmonicHybridLossConfig:
             raise ValueError("cmvn_mel_bins须为>=8的整数")
         if not (0.0 <= self.cmvn_mel_fmin < self.cmvn_mel_fmax <= self.sample_rate / 2.0):
             raise ValueError("cmvn_mel频率边界非法")
+        if not (0.0 < self.split_band_low_hz <= self.split_band_high_hz <= self.sample_rate / 2.0):
+            raise ValueError("分频段平滑过渡边界 split_band_low_hz / split_band_high_hz 非法")
         eff_phase = (
             (self.if_weight or 0.0) + (self.gd_weight or 0.0)
             if (self.if_weight is not None or self.gd_weight is not None)
@@ -350,6 +357,45 @@ def tri_mic_s1b_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
         snr_gate_center_db=0.0,
         snr_gate_scale_db=3.0,
         snr_gate_apply_to_gd=True,
+        stft_consistency_weight=0.0,
+        cmvn_mel_weight=0.0,
+        mr_mag_weight=0.6,
+        mr_sc_weight=0.0,
+        mr_complex_weight=0.0,
+    )
+
+
+def tri_mic_split_band_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
+    """分频段双目标 S1B 极简损失：0-4 kHz 对齐 S_FB（配 FB 活跃区门控），4-8 kHz 对齐 S_FF（3.5-4.5 kHz 幅度余弦平滑）。"""
+    return HarmonicHybridLossConfig(
+        center=False,
+        scale_floor=scale_floor,
+        pure_noise_scale=pure_noise_scale,
+        power_epsilon=1e-3,
+        charbonnier_eps=2e-3,
+        low_complex_weight=0.35,
+        mid_complex_weight=0.08,
+        high_complex_weight=0.0,
+        magnitude_weight=0.7,
+        harmonic_band_weight=1.5,
+        high_band_weight=1.0,
+        lin_mag_weight=0.0,
+        under_est_weight=1.0,
+        high_under_est_weight=1.0,
+        silent_frame_over_est_weight=1.0,
+        valley_over_est_weight=1.0,
+        leak_topk_weight=0.0,
+        delta_mag_weight=0.0,
+        phase_deriv_weight=0.0,
+        if_weight=0.15,
+        gd_weight=0.03,
+        snr_gate_enabled=True,
+        snr_gate_active_only=True,
+        snr_gate_center_db=0.0,
+        snr_gate_scale_db=3.0,
+        snr_gate_apply_to_gd=True,
+        split_band_low_hz=3500.0,
+        split_band_high_hz=4500.0,
         stft_consistency_weight=0.0,
         cmvn_mel_weight=0.0,
         mr_mag_weight=0.6,
@@ -455,13 +501,17 @@ class HarmonicHybridLoss(nn.Module):
                 raise ValueError("ff_noisy 形状须与 target 一致 [B,2,256,T]")
             noisy = ff_noisy.detach().to(dtype)
             sig_pow = ref.detach().square().sum(1, keepdim=True)  # [B, 1, F, T]
+            obs_pow = noisy.square().sum(1, keepdim=True)
             noise_pow = (noisy - ref.detach()).square().sum(1, keepdim=True)
             kernel = (3, 3) if frames >= 3 else (3, 1)
             pad = (1, 1) if frames >= 3 else (1, 0)
             sig_s = F.avg_pool2d(sig_pow, kernel_size=kernel, stride=1, padding=pad, count_include_pad=False)
+            obs_s = F.avg_pool2d(obs_pow, kernel_size=kernel, stride=1, padding=pad, count_include_pad=False)
             noise_s = F.avg_pool2d(noise_pow, kernel_size=kernel, stride=1, padding=pad, count_include_pad=False)
+            # 取 min(目标功率, 观测功率) 作有效信号功率：加噪场景与原口径一致，堵孔衰减或数字置零时不再误判为 0 dB。
+            eff_sig = torch.minimum(sig_s, obs_s)
             eps = c.snr_gate_eps
-            snr = 10.0 * torch.log10((sig_s + eps) / (noise_s + eps)).squeeze(1)
+            snr = 10.0 * torch.log10((eff_sig + eps) / (noise_s + eps)).squeeze(1)
         else:
             raise ValueError("启用 snr_gate_enabled=True 时须传入 ff_snr_db 或 ff_noisy")
 
@@ -540,7 +590,23 @@ class HarmonicHybridLoss(nn.Module):
         has_f = has_utt.to(dtype)
         return (per_utt * has_f).sum() / has_f.sum().clamp_min(1.0)
 
-    def _compute_batch(self, pred, ref, scale, ff_gate):
+    def _split_band_high_weight(self, n_freqs, n_fft, include_dc, device, dtype):
+        """构造分频段余弦平滑高频权重 [1, n_freqs, 1]，低带为 0（target），高带为 1（target_high）。"""
+        c = self.config
+        if include_dc:
+            bins = torch.arange(n_freqs, device=device, dtype=dtype)
+        else:
+            bins = torch.arange(1, n_freqs + 1, device=device, dtype=dtype)
+        freqs = bins * (c.sample_rate / n_fft)
+        lo, hi = c.split_band_low_hz, c.split_band_high_hz
+        if hi <= lo:
+            w = (freqs >= lo).to(dtype)
+        else:
+            t = ((freqs - lo) / (hi - lo)).clamp(0.0, 1.0)
+            w = 0.5 * (1.0 - torch.cos(math.pi * t))
+        return w[None, :, None]
+
+    def _compute_batch(self, pred, ref, scale, ff_gate, ref_high=None):
         c = self.config
         b, _, freq, frames = pred.shape
         device, dtype = pred.device, pred.dtype
@@ -550,16 +616,39 @@ class HarmonicHybridLoss(nn.Module):
         pc, pm, pred_power = self._compress(pred_n)
         tc, tm, ref_power = self._compress(ref_n)
         pm_lin = self._linear_mag(pred_power)
-        tm_lin = self._linear_mag(ref_power)
 
-        # 活跃语音、帧级静音与分频段谷底标记（须先于复谱门控，保证非活跃区恒为 1.0 全力压噪）
+        if ref_high is not None:
+            ref_high_n = ref_high / scale[:, None, None, None]
+            _, _, ref_high_power = self._compress(ref_high_n)
+            w_high = self._split_band_high_weight(
+                freq, c.n_fft, include_dc=False, device=device, dtype=dtype
+            )
+            ref_power_mag = (1.0 - w_high) * ref_power + w_high * ref_high_power
+            tm_mag = (
+                (ref_power_mag + c.power_epsilon).pow(c.compression / 2)
+                - c.power_epsilon ** (c.compression / 2)
+            )
+            tm_lin = self._linear_mag(ref_power_mag)
+        else:
+            ref_high_n = None
+            ref_power_mag = ref_power
+            tm_mag = tm
+            tm_lin = self._linear_mag(ref_power)
+
+        # 活跃语音、帧级静音与分频段谷底标记：
+        # 复谱与相位项（0-4k）以 ref_power（低带目标）判定；幅度项以 ref_power_mag（含高频目标）判定。
         active, silent_frame, valley_bin, _ = self._build_activity_masks(ref_power)
+        if ref_high is not None:
+            active_mag, silent_frame_mag, valley_bin_mag, _ = self._build_activity_masks(ref_power_mag)
+        else:
+            active_mag, silent_frame_mag, valley_bin_mag = active, silent_frame, valley_bin
+
         if c.snr_gate_enabled and c.snr_gate_active_only:
             complex_gate = torch.where(active, ff_gate, torch.ones_like(ff_gate))
         else:
             complex_gate = ff_gate
 
-        # 1. 分频段压缩复谱损失（仅活跃语音点按 FF SNR 软门控，静音/纯噪/谷底保持 1.0）
+        # 1. 分频段压缩复谱损失（仅活跃语音点按输入 SNR 软门控，静音/纯噪/谷底保持 1.0）
         diff_c = self._complex_distance(pc - tc)  # [B, F, T]
         lc_low = (diff_c[:, :c.low_complex_bins] * complex_gate[:, :c.low_complex_bins]).mean()
         if c.low_bins > c.low_complex_bins:
@@ -575,29 +664,29 @@ class HarmonicHybridLoss(nn.Module):
             lc_high = pred_n.new_zeros(())
 
         asym = torch.ones_like(pm)
-        over_mask = pm > tm
+        over_mask = pm > tm_mag
         if c.silent_frame_over_est_weight > 1.0:
             asym = torch.where(
-                silent_frame & over_mask,
+                silent_frame_mag & over_mask,
                 pred_n.new_full((), c.silent_frame_over_est_weight),
                 asym,
             )
         if c.valley_over_est_weight > 1.0:
             asym = torch.where(
-                valley_bin & over_mask,
+                valley_bin_mag & over_mask,
                 pred_n.new_full((), c.valley_over_est_weight),
                 asym,
             )
         if c.under_est_weight > 1.0:
             asym = torch.where(
-                active & (pm < tm),
+                active_mag & (pm < tm_mag),
                 pred_n.new_full((), c.under_est_weight),
                 asym,
             )
         if c.high_under_est_weight > 1.0 and c.high_under_est_start_bin < freq:
             high_freq_mask = torch.zeros((1, freq, 1), device=device, dtype=torch.bool)
             high_freq_mask[:, c.high_under_est_start_bin:, :] = True
-            high_under = active & (pm < tm) & high_freq_mask
+            high_under = active_mag & (pm < tm_mag) & high_freq_mask
             asym = torch.where(
                 high_under,
                 pred_n.new_full((), max(c.under_est_weight, c.high_under_est_weight)),
@@ -605,7 +694,7 @@ class HarmonicHybridLoss(nn.Module):
             )
 
         # 2. 频段加权压缩幅度 + 线性幅度损失
-        mag_err = self._distance(pm - tm) * asym
+        mag_err = self._distance(pm - tm_mag) * asym
         freq_weights = torch.ones(freq, device=device, dtype=dtype)
         freq_weights[c.harmonic_start_bin:c.harmonic_end_bin] = c.harmonic_band_weight
         if c.high_band_weight > 1.0 and c.low_bins < freq:
@@ -620,7 +709,7 @@ class HarmonicHybridLoss(nn.Module):
         # 3. 静音帧稀疏强漏噪 Top-K 聚焦损失
         l_leak_topk = pred_n.new_zeros(())
         if c.leak_topk_weight > 0:
-            leak = F.relu(pm_lin - tm_lin) * silent_frame.to(dtype)
+            leak = F.relu(pm_lin - tm_lin) * silent_frame_mag.to(dtype)
             flat_leak = leak.flatten(1)
             k = max(1, int(math.ceil(flat_leak.shape[1] * c.leak_topk_ratio)))
             topk_vals = torch.topk(flat_leak, k=k, dim=1, sorted=False).values
@@ -633,11 +722,11 @@ class HarmonicHybridLoss(nn.Module):
             delta_terms = []
             if freq > 1:
                 df_pred = pm[:, 1:, :] - pm[:, :-1, :]
-                df_ref = tm[:, 1:, :] - tm[:, :-1, :]
+                df_ref = tm_mag[:, 1:, :] - tm_mag[:, :-1, :]
                 delta_terms.append(self._distance(df_pred - df_ref).mean())
             if frames > 1:
                 dt_pred = pm[:, :, 1:] - pm[:, :, :-1]
-                dt_ref = tm[:, :, 1:] - tm[:, :, :-1]
+                dt_ref = tm_mag[:, :, 1:] - tm_mag[:, :, :-1]
                 delta_terms.append(self._distance(dt_pred - dt_ref).mean())
             if delta_terms:
                 l_delta = sum(delta_terms) / len(delta_terms)
@@ -725,10 +814,20 @@ class HarmonicHybridLoss(nn.Module):
                 ref_n, n_fft=c.n_fft, hop_length=c.hop_length,
                 win_length=c.win_length, center=c.center,
             ) * wav_scale
+            ref_high_wav = (
+                spec_to_waveform(
+                    ref_high_n, n_fft=c.n_fft, hop_length=c.hop_length,
+                    win_length=c.win_length, center=c.center,
+                ) * wav_scale
+                if ref_high_n is not None
+                else None
+            )
             if not c.center and pred_wav.shape[-1] > 2 * c.win_length:
                 trim = c.win_length
                 pred_wav = pred_wav[:, trim:-trim]
                 ref_wav = ref_wav[:, trim:-trim]
+                if ref_high_wav is not None:
+                    ref_high_wav = ref_high_wav[:, trim:-trim]
 
             if c.cmvn_mel_weight > 0:
                 l_cmvn_mel = self._cmvn_mel_loss(pred_wav, ref_wav)
@@ -740,10 +839,13 @@ class HarmonicHybridLoss(nn.Module):
                 for n_fft, hop, win_len in c.mr_resolutions:
                     pw = pred_wav
                     rw = ref_wav
+                    rw_hi = ref_high_wav
                     if pw.shape[-1] < n_fft:
                         pad_amt = n_fft - pw.shape[-1]
                         pw = F.pad(pw, (0, pad_amt))
                         rw = F.pad(rw, (0, pad_amt))
+                        if rw_hi is not None:
+                            rw_hi = F.pad(rw_hi, (0, pad_amt))
                     window = torch.hann_window(win_len, periodic=True, device=device, dtype=dtype)
                     ps = torch.stft(
                         pw, n_fft=n_fft, hop_length=hop, win_length=win_len,
@@ -757,6 +859,21 @@ class HarmonicHybridLoss(nn.Module):
                     rs_ri = torch.stack((rs.real, rs.imag), dim=1)
                     psc, psm, ps_pow = self._compress(ps_ri)
                     rsc, rsm, rs_pow = self._compress(rs_ri)
+                    if rw_hi is not None:
+                        rs_hi = torch.stft(
+                            rw_hi, n_fft=n_fft, hop_length=hop, win_length=win_len,
+                            window=window, center=True, normalized=True, return_complex=True,
+                        )
+                        rs_hi_ri = torch.stack((rs_hi.real, rs_hi.imag), dim=1)
+                        _, _, rs_hi_pow = self._compress(rs_hi_ri)
+                        w_mr = self._split_band_high_weight(
+                            rs_pow.shape[1], n_fft, include_dc=True, device=device, dtype=dtype
+                        )
+                        rs_pow = (1.0 - w_mr) * rs_pow + w_mr * rs_hi_pow
+                        rsm = (
+                            (rs_pow + c.power_epsilon).pow(c.compression / 2)
+                            - c.power_epsilon ** (c.compression / 2)
+                        )
                     if c.mr_mag_weight > 0:
                         mr_mags.append(self._distance(psm - rsm).mean())
                     if c.mr_sc_weight > 0:
@@ -828,6 +945,8 @@ class HarmonicHybridLoss(nn.Module):
         normalization_scale=None,
         ff_snr_db=None,
         ff_noisy=None,
+        target_high=None,
+        gate_noisy=None,
     ):
         if prediction.shape != target.shape or prediction.ndim != 4:
             raise ValueError("预测与目标须具有相同的[B,2,256,T]形状")
@@ -838,10 +957,23 @@ class HarmonicHybridLoss(nn.Module):
             raise ValueError("预测和目标须为浮点实虚张量")
         if target.device != prediction.device:
             raise ValueError("预测与目标须在同一设备")
+        if gate_noisy is not None and ff_noisy is not None:
+            raise ValueError("gate_noisy 与 ff_noisy 不可同时传入")
+        noisy_for_gate = gate_noisy if gate_noisy is not None else ff_noisy
 
         dtype = torch.float64 if prediction.dtype == torch.float64 else torch.float32
         pred, ref = prediction.to(dtype), target.detach().to(dtype)
         c = self.config
+        if target_high is not None:
+            if target_high.shape != target.shape or not target_high.is_floating_point():
+                raise ValueError("target_high 须与 target 同形状 [B,2,256,T] 且为浮点张量")
+            if target_high.device != prediction.device:
+                raise ValueError("target_high 须与预测在同一设备")
+            if c.mr_complex_weight > 0:
+                raise ValueError("分频段双目标模式不支持 mr_complex_weight > 0")
+            ref_high = target_high.detach().to(dtype)
+        else:
+            ref_high = None
 
         if lengths is None:
             lengths = torch.full((b,), frames, device=pred.device, dtype=torch.long)
@@ -856,9 +988,15 @@ class HarmonicHybridLoss(nn.Module):
 
         if normalization_scale is None:
             valid = torch.arange(frames, device=pred.device)[None, :] < lengths[:, None]
-            ref_valid = torch.where(valid[:, None, None, :], ref, torch.zeros_like(ref))
+            ref_pow_raw = ref.square().sum(1)  # [B, 256, T]
+            if ref_high is not None:
+                w_hi = self._split_band_high_weight(
+                    freq, c.n_fft, include_dc=False, device=pred.device, dtype=dtype
+                )
+                ref_pow_raw = (1.0 - w_hi) * ref_pow_raw + w_hi * ref_high.square().sum(1)
+            ref_pow_valid = torch.where(valid[:, None, :], ref_pow_raw, torch.zeros_like(ref_pow_raw))
             count = lengths.to(dtype) * freq
-            scale = (ref_valid.square().sum((1, 2, 3)) / count).sqrt()
+            scale = (ref_pow_valid.sum((1, 2)) / count).sqrt()
         else:
             scale = torch.as_tensor(normalization_scale, device=pred.device, dtype=dtype)
             if scale.shape != (b,) or not bool(torch.isfinite(scale).all()) or bool((scale < 0).any()):
@@ -869,10 +1007,10 @@ class HarmonicHybridLoss(nn.Module):
             is_pure_noise = raw_scale <= 1e-12
             scale = torch.where(is_pure_noise, scale.new_full((), c.pure_noise_scale), scale)
 
-        ff_gate = self._resolve_ff_gate(ref, ff_snr_db, ff_noisy, dtype)
+        ff_gate = self._resolve_ff_gate(ref, ff_snr_db, noisy_for_gate, dtype)
 
         if all_equal_full:
-            return self._compute_batch(pred, ref, scale, ff_gate)
+            return self._compute_batch(pred, ref, scale, ff_gate, ref_high=ref_high)
 
         totals = []
         parts_accum = None
@@ -883,6 +1021,7 @@ class HarmonicHybridLoss(nn.Module):
                 ref[i:i + 1, :, :, :li],
                 scale[i:i + 1],
                 ff_gate[i:i + 1, :, :li],
+                ref_high=None if ref_high is None else ref_high[i:i + 1, :, :, :li],
             )
             totals.append(t_i)
             if parts_accum is None:
