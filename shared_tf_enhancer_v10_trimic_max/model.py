@@ -43,6 +43,8 @@ class Config:
     global_hidden: int = 128
     low_head_freq_rank: int = 256
     low_head_kernel: int = 3
+    low_df_order: int = 0          # 0 为纯复谱 Mapping；>0（如 3）启用 0–4 kHz 因果多帧复数 Deep Filter + Mapping 残差
+    low_df_mic_indices: tuple = (0, 1)  # low_df_order > 0 时参与低频 Deep Filter 的麦克风通道索引
     encoder_time_kernel: int = 3   # 因果时间核：1 或 3（看 t-2, t-1, t）
     high_encoder_time_kernel: int | None = None  # None 时与 encoder 共享全带；与 encoder_time_kernel 不同时按 4 kHz 拆分为独立低/高频入口
     channel_time_kernel: int = 1   # 块内 channel[0] 因果时间核：1 或 3
@@ -64,6 +66,8 @@ class Config:
     def __post_init__(self):
         if isinstance(self.high_mic_indices, list):
             object.__setattr__(self, "high_mic_indices", tuple(self.high_mic_indices))
+        if isinstance(self.low_df_mic_indices, list):
+            object.__setattr__(self, "low_df_mic_indices", tuple(self.low_df_mic_indices))
         if isinstance(self.global_after_blocks, list):
             object.__setattr__(self, "global_after_blocks", tuple(self.global_after_blocks))
         if self.num_mics not in (2, 3) or not 0 <= self.reference_mic < self.num_mics:
@@ -99,6 +103,15 @@ class Config:
             raise ValueError("use_time_proj=False 时要求 dim == hidden_dim")
         if type(self.low_head_kernel) is not int or self.low_head_kernel < 1 or self.low_head_kernel % 2 == 0:
             raise ValueError("low_head_kernel 必须是正奇数")
+        if type(self.low_df_order) is not int or self.low_df_order < 0:
+            raise ValueError("low_df_order 必须是非负整数")
+        if self.low_df_order > 0:
+            if (
+                len(self.low_df_mic_indices) < 1
+                or any(type(i) is not int or not 0 <= i < self.num_mics for i in self.low_df_mic_indices)
+                or len(set(self.low_df_mic_indices)) != len(self.low_df_mic_indices)
+            ):
+                raise ValueError("low_df_order > 0 时须提供非空、互异且合法的 low_df_mic_indices")
         for kt_name in ("encoder_time_kernel", "channel_time_kernel", "head_time_kernel"):
             kt = getattr(self, kt_name)
             if type(kt) is not int or kt < 1:
@@ -139,7 +152,7 @@ def load_config(path=None):
     path = Path(path) if path else Path(__file__).with_name("config.yaml")
     with path.open(encoding="utf-8") as f:
         data = yaml.safe_load(f)
-    for k in ("high_mic_indices", "global_after_blocks"):
+    for k in ("high_mic_indices", "low_df_mic_indices", "global_after_blocks"):
         if k in data and isinstance(data[k], list):
             data[k] = tuple(data[k])
     return Config(**data)
@@ -316,10 +329,24 @@ class LowFreqHarmonicHead(nn.Module):
             nn.BatchNorm2d(c.dim, eps=c.norm_eps),
             nn.ReLU(),
         )
-        self.out = nn.Conv2d(c.dim, 2, (3, 1), padding=(1, 0))
+        self.df_order = c.low_df_order
+        self.df_num_mics = len(c.low_df_mic_indices) if c.low_df_order > 0 else 0
+        self.df_taps = self.df_order * self.df_num_mics
+        out_channels = 2 * self.df_taps + 2
+        self.out = nn.Conv2d(c.dim, out_channels, (3, 1), padding=(1, 0))
         nn.init.normal_(self.out.weight, std=1e-3)
         with torch.no_grad():
             self.out.bias.zero_()
+            if c.low_df_order > 0:
+                # 当前帧默认优先给 FB(1) 实部抽头温和初值（若无 FB 则取参考麦或首路），便于稳健起步
+                if 1 in c.low_df_mic_indices:
+                    init_mic_pos = c.low_df_mic_indices.index(1)
+                elif c.reference_mic in c.low_df_mic_indices:
+                    init_mic_pos = c.low_df_mic_indices.index(c.reference_mic)
+                else:
+                    init_mic_pos = 0
+                cur_tap_idx = (c.low_df_order - 1) * self.df_num_mics + init_mic_pos
+                self.out.bias[cur_tap_idx].fill_(c.initial_gain)
 
     def forward(self, z_low: Tensor, cache_low: Tensor | None = None, use_freq_gemm: bool = False, single_frame: bool = False):
         if use_freq_gemm:
@@ -408,12 +435,15 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             head_ch = math.ceil(need_ch * c.high_bands / c.num_freqs)
         else:
             head_ch = (max(c.head_time_kernel, self.high_head_kt) - 1) * c.dim
-        return {
+        layout = {
             "gru": depth * c.hidden_dim,
             "encoder": enc_ch,
             "channel": depth * (c.channel_time_kernel - 1) * c.dim,
             "head": head_ch,
         }
+        if c.low_df_order > 1:
+            layout["low_df"] = (c.low_df_order - 1) * (2 * len(c.low_df_mic_indices))
+        return layout
 
     def total_state_channels(self) -> int:
         return sum(self.state_layout().values())
@@ -422,12 +452,15 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
         c = self.config
         return self.encoder.weight.new_zeros(batch_size, self.total_state_channels(), c.num_freqs, 1)
 
-    def split_state_sections(self, state: Tensor):
+    def split_state_dict(self, state: Tensor) -> dict[str, Tensor | None]:
         layout = self.state_layout()
         sizes = [v for v in layout.values() if v > 0]
         names = [k for k, v in layout.items() if v > 0]
         parts = torch.split(state, sizes, dim=1) if len(sizes) > 1 else (state,)
-        mapping = dict(zip(names, parts))
+        return dict(zip(names, parts))
+
+    def split_state_sections(self, state: Tensor):
+        mapping = self.split_state_dict(state)
         return (
             mapping.get("gru"),
             mapping.get("encoder"),
@@ -499,6 +532,50 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             return F.linear(band_gain.reshape(-1, bands), self.erb.synthesis_matrix).reshape(*lead, -1, 1)
         return F.linear(band_gain.transpose(-1, -2), self.erb.synthesis_matrix).transpose(-1, -2)
 
+    def _apply_low_deep_filter(
+        self,
+        low_params: Tensor,
+        low_df_x: Tensor,
+        low_df_cache: Tensor | None,
+        single_frame: bool = False,
+    ) -> tuple[Tensor, Tensor | None, Tensor]:
+        """0–4 kHz 因果多帧复数 Deep Filter + Mapping 残差（纯 Split/Mul/Sub/Add，零 ReduceSum/Pad）。"""
+        c = self.config
+        order = c.low_df_order
+        m_df = len(c.low_df_mic_indices)
+        k_taps = order * m_df
+        low = c.low_bins
+        b, _, _, t = low_params.shape
+        concat_fn = _causal_concat_frame if single_frame else _causal_concat_and_next_cache
+
+        cache_128 = low_df_cache[:, :, :low, :] if low_df_cache is not None else None
+        win, next_cache_128 = concat_fn(low_df_x, cache_128, order)
+        win_re, win_im = torch.split(win, m_df, dim=1)  # 各 [B, M_df, 128, T + order - 1]
+        if single_frame:
+            x_re = win_re.permute(0, 3, 1, 2).reshape(b, k_taps, low, 1)
+            x_im = win_im.permute(0, 3, 1, 2).reshape(b, k_taps, low, 1)
+        else:
+            x_re = torch.cat([win_re[..., idx : idx + t] for idx in range(order)], dim=1)
+            x_im = torch.cat([win_im[..., idx : idx + t] for idx in range(order)], dim=1)
+
+        w_re, w_im, r_map = torch.split(low_params, [k_taps, k_taps, 2], dim=1)
+        t_re = w_re * x_re - w_im * x_im
+        t_im = w_re * x_im + w_im * x_re
+        taps_ri = torch.cat((t_re, t_im), dim=2)  # [B, K, 256, T]
+        parts = torch.split(taps_ri, 1, dim=1)
+        acc = parts[0]
+        for p in parts[1:]:
+            acc = acc + p
+        df_out = acc.reshape(b, 2, low, t)
+        low_spectrum = df_out + r_map
+
+        if next_cache_128 is not None:
+            pad_hi = next_cache_128.new_zeros(b, next_cache_128.shape[1], c.high_bands, 1)
+            next_df_cache = torch.cat((next_cache_128, pad_hi), dim=2)
+        else:
+            next_df_cache = None
+        return low_spectrum, next_df_cache, r_map
+
     def output_spectrum(
         self,
         z: Tensor,
@@ -506,6 +583,8 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
         head_cache: Tensor | None = None,
         use_freq_gemm: bool = False,
         single_frame: bool = False,
+        low_df_x: Tensor | None = None,
+        low_df_cache: Tensor | None = None,
     ):
         c = self.config
         low = c.low_bins
@@ -523,9 +602,15 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             cache_low = head_cache[:, :low_ch, :low, :] if low_ch > 0 else None
             cache_high = head_cache[:, :high_ch, low:, :] if high_ch > 0 else None
 
-        low_spectrum, next_cache_low = self.low_head(
+        low_raw, next_cache_low = self.low_head(
             z[:, :, :low], cache_low, use_freq_gemm=use_freq_gemm, single_frame=single_frame
         )
+        if c.low_df_order > 0:
+            low_spectrum, next_df_cache, low_df_residual = self._apply_low_deep_filter(
+                low_raw, low_df_x, low_df_cache, single_frame=single_frame
+            )
+        else:
+            low_spectrum, next_df_cache, low_df_residual = low_raw, None, None
         if single_frame:
             hh_in, next_cache_high = _causal_concat_frame(z[:, :, low:], cache_high, self.high_head_kt)
         else:
@@ -579,7 +664,10 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             next_head_cache = torch.cat((pad_lo, next_cache_high), dim=2)
         else:
             next_head_cache = None
-        return output, next_head_cache, {"low_spectrum": low_spectrum, "high_gain": high_gain}
+        aux = {"low_spectrum": low_spectrum, "high_gain": high_gain}
+        if low_df_residual is not None:
+            aux["low_df_residual"] = low_df_residual
+        return output, next_head_cache, next_df_cache, aux
 
     @torch.no_grad()
     def output_stats(self, aux):
@@ -626,7 +714,19 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
         else:
             high_refs = (x[:, c.reference_mic],)
 
-        gru_state, enc_cache, ch_cache_all, head_cache = self.split_state_sections(state)
+        state_map = self.split_state_dict(state)
+        gru_state = state_map.get("gru")
+        enc_cache = state_map.get("encoder")
+        ch_cache_all = state_map.get("channel")
+        head_cache = state_map.get("head")
+        low_df_cache = state_map.get("low_df")
+        if c.low_df_order > 0:
+            low = c.low_bins
+            df_re = torch.cat([x[:, i, 0:1, :low, :] for i in c.low_df_mic_indices], dim=1)
+            df_im = torch.cat([x[:, i, 1:2, :low, :] for i in c.low_df_mic_indices], dim=1)
+            low_df_x = torch.cat((df_re, df_im), dim=1)
+        else:
+            low_df_x = None
         erb_x = self.erb.encode(x.reshape(b, 2 * c.num_mics, 256, t))
         z, next_enc_cache = self.encode_features(erb_x, enc_cache, single_frame=False)
 
@@ -647,7 +747,9 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             if tag in self.global_mixers:
                 z = self.global_mixers[tag](z)
 
-        y, next_head_cache, aux = self.output_spectrum(z, high_refs, head_cache)
+        y, next_head_cache, next_df_cache, aux = self.output_spectrum(
+            z, high_refs, head_cache, low_df_x=low_df_x, low_df_cache=low_df_cache
+        )
         next_parts = [torch.cat(out_gru, dim=1)]
         if next_enc_cache is not None:
             next_parts.append(next_enc_cache)
@@ -655,6 +757,8 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             next_parts.append(torch.cat(out_ch, dim=1))
         if next_head_cache is not None:
             next_parts.append(next_head_cache)
+        if next_df_cache is not None:
+            next_parts.append(next_df_cache)
         next_state = torch.cat(next_parts, dim=1)
         return (y, next_state, aux) if return_aux else (y, next_state)
 
@@ -685,7 +789,19 @@ class FrameExport(nn.Module):
             r = c.reference_mic
             high_refs = (x[:, 2 * r : 2 * r + 2],)
 
-        gru_state, enc_cache, ch_cache_all, head_cache = m.split_state_sections(state)
+        state_map = m.split_state_dict(state)
+        gru_state = state_map.get("gru")
+        enc_cache = state_map.get("encoder")
+        ch_cache_all = state_map.get("channel")
+        head_cache = state_map.get("head")
+        low_df_cache = state_map.get("low_df")
+        if c.low_df_order > 0:
+            low = c.low_bins
+            df_re = torch.cat([x[:, 2 * i : 2 * i + 1, :low, :] for i in c.low_df_mic_indices], dim=1)
+            df_im = torch.cat([x[:, 2 * i + 1 : 2 * i + 2, :low, :] for i in c.low_df_mic_indices], dim=1)
+            low_df_x = torch.cat((df_re, df_im), dim=1)
+        else:
+            low_df_x = None
         erb_x = m.erb.encode(x)
         z, next_enc_cache = m.encode_features(erb_x, enc_cache, single_frame=True)
 
@@ -709,8 +825,14 @@ class FrameExport(nn.Module):
             if tag in m.global_mixers:
                 z = m.global_mixers[tag](z)
 
-        y, next_head_cache, _ = m.output_spectrum(
-            z, high_refs, head_cache, use_freq_gemm=self.use_freq_gemm, single_frame=True
+        y, next_head_cache, next_df_cache, _ = m.output_spectrum(
+            z,
+            high_refs,
+            head_cache,
+            use_freq_gemm=self.use_freq_gemm,
+            single_frame=True,
+            low_df_x=low_df_x,
+            low_df_cache=low_df_cache,
         )
         next_parts = [torch.cat(out_gru, dim=1)]
         if next_enc_cache is not None:
@@ -719,6 +841,8 @@ class FrameExport(nn.Module):
             next_parts.append(torch.cat(out_ch, dim=1))
         if next_head_cache is not None:
             next_parts.append(next_head_cache)
+        if next_df_cache is not None:
+            next_parts.append(next_df_cache)
         return y, torch.cat(next_parts, dim=1)
 
 

@@ -197,6 +197,89 @@ class V10ModelTests(unittest.TestCase):
             yy, _ = m(future, initial)
             torch.testing.assert_close(y[..., :5], yy[..., :5], atol=0, rtol=0)
 
+    def test_low_df3_plus_mapping_residual_causality_and_streaming(self):
+        for bad_kwargs in (
+            {"low_df_order": -1},
+            {"low_df_order": True},
+            {"low_df_order": 3, "low_df_mic_indices": ()},
+            {"low_df_order": 3, "low_df_mic_indices": (0, 0)},
+            {"low_df_order": 3, "low_df_mic_indices": (0, 3)},
+        ):
+            with self.assertRaises(ValueError):
+                Config(**bad_kwargs)
+
+        c = Config(
+            pattern="ABC", freq_rank=192, channel_hidden=128, use_time_proj=False,
+            global_after_blocks=(1,), global_proj_dim=16, global_dim=96, global_hidden=192,
+            low_head_freq_rank=192, low_head_kernel=5,
+            low_df_order=3, low_df_mic_indices=(0, 1),
+            encoder_time_kernel=1, high_encoder_time_kernel=3,
+            channel_time_kernel=1, head_time_kernel=1, high_head_time_kernel=3,
+        )
+        m = SharedTFEnhancerV10TriMicMax(c).eval()
+        self.assertEqual(m.state_layout(), {"gru": 96, "encoder": 3, "channel": 0, "head": 13, "low_df": 8})
+        self.assertEqual(m.total_state_channels(), 120)
+
+        # 1. 解析核验：把 low_head.out 权重置零、偏置设已知复权重，验证输出精确等于 3 帧双麦复数 FIR + 残差
+        m_ana = SharedTFEnhancerV10TriMicMax(c).eval()
+        with torch.no_grad():
+            m_ana.low_head.out.weight.zero_()
+            # 6 个抽头顺序：(t-2,FF), (t-2,FB), (t-1,FF), (t-1,FB), (t,FF), (t,FB)
+            w_re_vals = [0.2, -0.1, 0.3, 0.4, -0.2, 0.5]
+            w_im_vals = [0.1, 0.25, -0.15, 0.05, 0.3, -0.2]
+            r_vals = [0.7, -0.3]
+            m_ana.low_head.out.bias.copy_(torch.tensor(w_re_vals + w_im_vals + r_vals))
+            torch.manual_seed(17)
+            x_ana = torch.randn(1, 3, 2, 256, 6)
+            y_ana, _ = m_ana(x_ana, m_ana.initial_state(1))
+            # 校验 t=3（已有完整 t-2, t-1, t）
+            ref_re = torch.full((1, 128), r_vals[0])
+            ref_im = torch.full((1, 128), r_vals[1])
+            for tap_i, dt in enumerate((1, 2, 3)):  # t-2=1, t-1=2, t=3
+                for mic_pos, mic_idx in enumerate((0, 1)):
+                    k = tap_i * 2 + mic_pos
+                    xr = x_ana[:, mic_idx, 0, :128, dt]
+                    xi = x_ana[:, mic_idx, 1, :128, dt]
+                    ref_re = ref_re + (w_re_vals[k] * xr - w_im_vals[k] * xi)
+                    ref_im = ref_im + (w_re_vals[k] * xi + w_im_vals[k] * xr)
+            torch.testing.assert_close(y_ana[:, 0, :128, 3], ref_re, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(y_ana[:, 1, :128, 3], ref_im, atol=1e-5, rtol=1e-5)
+
+            # 2. 双麦全零（模拟极端堵孔）时 Mapping 残差仍可输出非零低频谱
+            x_vpu_only = torch.zeros_like(x_ana)
+            x_vpu_only[:, 2] = x_ana[:, 2]
+            y_vpu, _ = m_ana(x_vpu_only, m_ana.initial_state(1))
+            torch.testing.assert_close(y_vpu[:, 0, :128, 3], torch.full((1, 128), r_vals[0]), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(y_vpu[:, 1, :128, 3], torch.full((1, 128), r_vals[1]), atol=1e-5, rtol=1e-5)
+
+        # 3. 整段前向与单帧折叠导出严格等价 + 因果性 + 反向梯度
+        torch.manual_seed(43)
+        x = torch.randn(1, 3, 2, 256, 12)
+        initial = m.initial_state(1)
+        with torch.no_grad():
+            y, final_state, aux = m(x, initial, return_aux=True)
+            self.assertIn("low_df_residual", aux)
+            fe = FrameExport(fold_bn(m, fold_scale=True).eval(), use_freq_gemm=True).eval()
+            st = initial.clone()
+            outs = []
+            for t in range(x.shape[-1]):
+                yt, st = fe(x[..., t : t + 1].reshape(1, 6, 256, 1), st)
+                outs.append(yt)
+            y_stream = torch.cat(outs, dim=-1)
+            self.assertLess((y - y_stream).abs().max().item(), 1e-5)
+            self.assertLess((final_state - st).abs().max().item(), 1e-5)
+
+            future = x.clone()
+            future[..., 5:] = torch.randn_like(future[..., 5:]) * 10
+            yy, _ = m(future, initial)
+            torch.testing.assert_close(y[..., :5], yy[..., :5], atol=0, rtol=0)
+
+        m.train()
+        y_tr, _ = m(x)
+        y_tr.square().mean().backward()
+        self.assertIsNotNone(m.low_head.out.weight.grad)
+        self.assertTrue(torch.isfinite(m.low_head.out.weight.grad).all())
+
 
 if __name__ == "__main__":
     unittest.main()

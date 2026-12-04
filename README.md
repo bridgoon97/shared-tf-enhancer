@@ -15,7 +15,7 @@
 | `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 152 | 默认保留原生 `GRU`（`seq_len=1` 不拆开，`--unfold-gru` 可回退旧版）；含 `HarmonicHybridLoss` 与 `HarmonicGANLoss` |
 | `shared_tf_enhancer_v8_convglobal/` | V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头） | 1,119,107 | 1.82 MB | 5.25 G | 232 | 2 路输入 `[Mic, VPU]`，零 `seq_len>1` GRU，状态 `80.0 KiB` |
 | `shared_tf_enhancer_v9_trimic/` | V9 TriMic（基于 V7 主干，3 路 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合） | 286,886 | 0.91 MB | 4.07 G | 216 | 守住 V7 1.0 MB / 10 ms 算力边界；S1B 极简损失 + 活跃区门控 + 分频段双目标 + 独立 IF + 三档堵孔开关 |
-| `shared_tf_enhancer_v10_trimic_max/` | **V10 TriMic Max（三麦低复用主干 + 因果时间卷积，含 S4 / V10-B / V10-C）** | **1,071,494** | **1.72 MB** | **4.62 G** | **213** | 支持独立 `encoder_time_kernel` / `high_encoder_time_kernel` / `head_time_kernel` / `high_head_time_kernel` 与分频段双目标损失 |
+| `shared_tf_enhancer_v10_trimic_max/` | **V10 TriMic Max（三麦低复用主干 + 因果时间卷积，含 S4 / V10-B / V10-C）** | **1,071,494** | **1.72 MB** | **4.62 G** | **213** | 支持分频段入口/出口因果 `k_t=3`、低频 `low_df_order` 多帧复数 DF 加残差与分频段双目标损失 |
 
 > 注：表中内存与 FLOPs 来自各版本 `resource_audit.py` 的静态审计（固定 `B=1/T=1`、FP16 激活、INT8 滤波器、DSP 持有状态），不替代芯片编译器实测。
 
@@ -37,6 +37,7 @@
 - `V10-CapProbe-S1_三麦低复用候选与V10因果卷积容量探针.md`
 - `V10-CapProbe-S1b_S4高频因果卷积微探针.md`
 - `V10-CapProbe-S1c_中频谐波归因与分频入口微探针.md`
+- `V10-CapProbe-S1d_高频加权与低频3帧DeepFilter微探针.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
@@ -66,7 +67,7 @@ python -m unittest \
   shared_tf_enhancer_v9_trimic.test_losses \
   shared_tf_enhancer_v9_trimic.test_augment -v
 
-# 验证 V10 TriMic Max（24 项单测）
+# 验证 V10 TriMic Max（25 项单测）
 python -m unittest \
   shared_tf_enhancer_v10_trimic_max.test_model \
   shared_tf_enhancer_v10_trimic_max.test_mapping \
