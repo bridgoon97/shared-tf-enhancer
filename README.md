@@ -1,4 +1,4 @@
-# Shared TF Enhancer (V1–V9)
+# Shared TF Enhancer (V1–V10)
 
 面向端侧 NPU（单核、静态 shape、16 kHz / 10 ms 帧移）的共享时频语音增强网络演进仓库，包含各版本模型实现、流式单帧 ONNX 导出、静态资源审计、谐波混合与判别器训练损失，以及配套实验任务规格。
 
@@ -14,7 +14,8 @@
 | `shared_tf_enhancer_v6_linmask/` | V6 线性无界乘性掩码（ABCD 四块） | 286,403 | 0.91 MB | 4.07 G | 223 | 低频线性复数掩码 + 高频 32 带实掩码 |
 | `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 152 | 默认保留原生 `GRU`（`seq_len=1` 不拆开，`--unfold-gru` 可回退旧版）；含 `HarmonicHybridLoss` 与 `HarmonicGANLoss` |
 | `shared_tf_enhancer_v8_convglobal/` | V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头） | 1,119,107 | 1.82 MB | 5.25 G | 232 | 2 路输入 `[Mic, VPU]`，零 `seq_len>1` GRU，状态 `80.0 KiB` |
-| `shared_tf_enhancer_v9_trimic/` | **V9 TriMic（基于 V7 主干，3 路 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合）** | **286,886** | **0.91 MB** | **4.07 G** | **216** | 守住 V7 1.0 MB / 10 ms 算力边界；S1B 极简损失 + 活跃区 FF 门控（`snr_gate_active_only=True`）+ 独立 IF + 三档堵孔开关 |
+| `shared_tf_enhancer_v9_trimic/` | V9 TriMic（基于 V7 主干，3 路 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合） | 286,886 | 0.91 MB | 4.07 G | 216 | 守住 V7 1.0 MB / 10 ms 算力边界；S1B 极简损失 + 活跃区门控 + 分频段双目标 + 独立 IF + 三档堵孔开关 |
+| `shared_tf_enhancer_v10_trimic_max/` | **V10 TriMic Max（三麦低复用主干 + 因果时间卷积，含 S4 / V10-B / V10-C）** | **1,071,494** | **1.72 MB** | **4.62 G** | **213** | 支持独立 `encoder_time_kernel` / `head_time_kernel` / `high_head_time_kernel` 与分频段双目标损失 |
 
 > 注：表中内存与 FLOPs 来自各版本 `resource_audit.py` 的静态审计（固定 `B=1/T=1`、FP16 激活、INT8 滤波器、DSP 持有状态），不替代芯片编译器实测。
 
@@ -33,6 +34,8 @@
 - `V9-TriMic-S1_三路联合输入与FF门控损失基线训练.md`
 - `V9-TriMic-S1B-Fix_活跃区门控修复与S1B极简损失快探针.md`
 - `V9-TriMic-S2_脏污堵孔三档增强微调与退化门禁.md`
+- `V10-CapProbe-S1_三麦低复用候选与V10因果卷积容量探针.md`
+- `V10-CapProbe-S1b_S4高频因果卷积微探针.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
@@ -55,15 +58,22 @@ python -m unittest \
   shared_tf_enhancer_v8_convglobal.test_mapping \
   shared_tf_enhancer_v8_convglobal.test_losses -v
 
-# 验证 V9 TriMic（26 项单测）
+# 验证 V9 TriMic（28 项单测）
 python -m unittest \
   shared_tf_enhancer_v9_trimic.test_model \
   shared_tf_enhancer_v9_trimic.test_mapping \
   shared_tf_enhancer_v9_trimic.test_losses \
   shared_tf_enhancer_v9_trimic.test_augment -v
 
-# 导出 V9 单帧 ONNX 与静态资源审计
-python -m shared_tf_enhancer_v9_trimic.export_onnx
+# 验证 V10 TriMic Max（23 项单测）
+python -m unittest \
+  shared_tf_enhancer_v10_trimic_max.test_model \
+  shared_tf_enhancer_v10_trimic_max.test_mapping \
+  shared_tf_enhancer_v10_trimic_max.test_losses \
+  shared_tf_enhancer_v10_trimic_max.test_augment -v
+
+# 导出 V10 单帧 ONNX 与静态资源审计
+python -m shared_tf_enhancer_v10_trimic_max.export_onnx
 ```
 
 ## 数据与边界声明

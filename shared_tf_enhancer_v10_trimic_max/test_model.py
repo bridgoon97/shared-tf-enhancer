@@ -98,6 +98,51 @@ class V10ModelTests(unittest.TestCase):
         self.assertIn("高频FF复增益模mean", stats)
         self.assertIn("高频FB复增益模mean", stats)
 
+    def test_independent_high_head_kt3_compact_state_and_streaming(self):
+        """验证 S4 主干 + 仅 high_head 启用因果 k_t=3（low_head 保持 k_t=1）的紧凑状态与流式等价。"""
+        for enc_kt, expected_enc_ch in ((1, 0), (3, 12)):
+            cfg = Config(
+                pattern="ABC",
+                freq_rank=192,
+                channel_hidden=128,
+                use_time_proj=False,
+                global_after_blocks=(1,),
+                global_proj_dim=16,
+                global_dim=96,
+                global_hidden=192,
+                low_head_freq_rank=192,
+                low_head_kernel=5,
+                encoder_time_kernel=enc_kt,
+                channel_time_kernel=1,
+                head_time_kernel=1,
+                high_head_time_kernel=3,
+            )
+            m = SharedTFEnhancerV10TriMicMax(cfg).eval()
+            self.assertEqual(m.low_head.kt, 1)
+            self.assertEqual(m.high_head_kt, 3)
+            self.assertEqual(m.high_head.kernel_size, (3, 3))
+            self.assertEqual(m.state_layout(), {"gru": 96, "encoder": expected_enc_ch, "channel": 0, "head": 13})
+            x = torch.randn(1, 3, 2, 256, 8)
+            initial = torch.randn_like(m.initial_state()) * 0.1
+            y, s = m(x, initial)
+            a, ss = m(x[..., :3], initial)
+            b, ss = m(x[..., 3:], ss)
+            torch.testing.assert_close(y, torch.cat((a, b), -1), atol=5e-6, rtol=5e-5)
+            torch.testing.assert_close(s, ss, atol=5e-6, rtol=5e-5)
+            deploy = FrameExport(fold_bn(m, fold_scale=True), use_freq_gemm=True)
+            st = initial
+            outs = []
+            for t in range(x.shape[-1]):
+                y1, st = deploy(x[..., t : t + 1].reshape(1, 6, 256, 1), st)
+                outs.append(y1)
+            torch.testing.assert_close(y, torch.cat(outs, -1), atol=5e-6, rtol=5e-5)
+            torch.testing.assert_close(s, st, atol=5e-6, rtol=5e-5)
+            # 严格因果性
+            future = x.clone()
+            future[..., 4:] = torch.randn_like(future[..., 4:]) * 10
+            yy, _ = m(future, initial)
+            torch.testing.assert_close(y[..., :4], yy[..., :4], atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

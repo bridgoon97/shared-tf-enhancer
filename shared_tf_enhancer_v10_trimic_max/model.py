@@ -13,6 +13,7 @@ from pathlib import Path
 import argparse
 import copy
 import json
+import math
 import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
@@ -44,7 +45,8 @@ class Config:
     low_head_kernel: int = 3
     encoder_time_kernel: int = 3   # 因果时间核：1 或 3（看 t-2, t-1, t）
     channel_time_kernel: int = 1   # 块内 channel[0] 因果时间核：1 或 3
-    head_time_kernel: int = 3      # low_head.local_conv 与 high_head 因果时间核：1 或 3
+    head_time_kernel: int = 3      # low_head.local_conv 因果时间核（也作 high_head 默认值）：1 或 3
+    high_head_time_kernel: int | None = None  # None 时沿用 head_time_kernel；可独立为 high_head 设为 3
     residual_scale: float = 0.5
     sample_rate: int = 16000
     hop_length: int = 160
@@ -100,6 +102,9 @@ class Config:
             kt = getattr(self, kt_name)
             if type(kt) is not int or kt < 1:
                 raise ValueError(f"{kt_name} 必须是正整数")
+        if self.high_head_time_kernel is not None:
+            if type(self.high_head_time_kernel) is not int or self.high_head_time_kernel < 1:
+                raise ValueError("high_head_time_kernel 必须是正整数或 None")
         if not self.pattern or any(k not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for k in self.pattern):
             raise ValueError("pattern 必须是非空大写字母串")
         if any(type(i) is not int or i < 0 or i >= len(self.pattern) for i in self.global_after_blocks):
@@ -349,8 +354,9 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
         self.blocks = nn.ModuleDict({k: Block(c) for k in dict.fromkeys(c.pattern)})
         self.global_mixers = nn.ModuleDict({str(i): GlobalConvMixer(c) for i in c.global_after_blocks})
         self.low_head = LowFreqHarmonicHead(c)
+        self.high_head_kt = c.high_head_time_kernel if c.high_head_time_kernel is not None else c.head_time_kernel
         high_out_channels = 4 if c.high_fusion_mode == "dual_complex" else 1
-        self.high_head = nn.Conv2d(c.dim, high_out_channels, (3, c.head_time_kernel), padding=(1, 0))
+        self.high_head = nn.Conv2d(c.dim, high_out_channels, (3, self.high_head_kt), padding=(1, 0))
         nn.init.normal_(self.high_head.weight, std=1e-3)
         with torch.no_grad():
             self.high_head.bias.zero_()
@@ -362,15 +368,24 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             else:
                 self.high_head.bias.fill_(c.initial_gain)
 
+    def _use_compact_high_cache(self) -> bool:
+        c = self.config
+        return c.head_time_kernel == 1 and self.high_head_kt > 1 and (c.num_freqs % c.high_bands == 0)
+
     def state_layout(self) -> dict[str, int]:
         """返回单一状态张量中各逻辑段的通道数。"""
         c = self.config
         depth = len(c.pattern)
+        if self._use_compact_high_cache():
+            need_ch = (self.high_head_kt - 1) * c.dim
+            head_ch = math.ceil(need_ch * c.high_bands / c.num_freqs)
+        else:
+            head_ch = (max(c.head_time_kernel, self.high_head_kt) - 1) * c.dim
         return {
             "gru": depth * c.hidden_dim,
             "encoder": (c.encoder_time_kernel - 1) * (2 * c.num_mics),
             "channel": depth * (c.channel_time_kernel - 1) * c.dim,
-            "head": (c.head_time_kernel - 1) * c.dim,
+            "head": head_ch,
         }
 
     def total_state_channels(self) -> int:
@@ -409,15 +424,27 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
     ):
         c = self.config
         low = c.low_bins
-        cache_low = head_cache[:, :, :low, :] if head_cache is not None else None
-        cache_high = head_cache[:, :, low:, :] if head_cache is not None else None
+        low_ch = (c.head_time_kernel - 1) * c.dim
+        high_ch = (self.high_head_kt - 1) * c.dim
+        compact_high = self._use_compact_high_cache()
+        if head_cache is None:
+            cache_low, cache_high = None, None
+        elif compact_high:
+            b = head_cache.shape[0]
+            ratio = c.num_freqs // c.high_bands
+            cache_low = None
+            cache_high = head_cache.reshape(b, head_cache.shape[1] * ratio, c.high_bands, 1)[:, :high_ch, :, :]
+        else:
+            cache_low = head_cache[:, :low_ch, :low, :] if low_ch > 0 else None
+            cache_high = head_cache[:, :high_ch, low:, :] if high_ch > 0 else None
+
         low_spectrum, next_cache_low = self.low_head(
             z[:, :, :low], cache_low, use_freq_gemm=use_freq_gemm, single_frame=single_frame
         )
         if single_frame:
-            hh_in, next_cache_high = _causal_concat_frame(z[:, :, low:], cache_high, c.head_time_kernel)
+            hh_in, next_cache_high = _causal_concat_frame(z[:, :, low:], cache_high, self.high_head_kt)
         else:
-            hh_in, next_cache_high = _causal_concat_and_next_cache(z[:, :, low:], cache_high, c.head_time_kernel)
+            hh_in, next_cache_high = _causal_concat_and_next_cache(z[:, :, low:], cache_high, self.high_head_kt)
         band_gain = self.high_head(hh_in)
         high_gain = self.expand_high_gain(band_gain)
         if c.high_fusion_mode == "dual_complex":
@@ -432,11 +459,41 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             ref = high_refs[0]
             high_spectrum = ref[:, :, low:] * high_gain
         output = torch.cat((low_spectrum, high_spectrum), dim=2)
-        next_head_cache = (
-            torch.cat((next_cache_low, next_cache_high), dim=2)
-            if next_cache_low is not None and next_cache_high is not None
-            else None
-        )
+
+        if compact_high:
+            b = next_cache_high.shape[0]
+            ratio = c.num_freqs // c.high_bands
+            packed_ch = self.state_layout()["head"]
+            pad_ch = packed_ch * ratio - high_ch
+            if pad_ch > 0:
+                pad = next_cache_high.new_zeros(b, pad_ch, c.high_bands, 1)
+                packed = torch.cat((next_cache_high, pad), dim=1)
+            else:
+                packed = next_cache_high
+            next_head_cache = packed.reshape(b, packed_ch, c.num_freqs, 1)
+        elif next_cache_low is not None and next_cache_high is not None:
+            head_ch = self.state_layout()["head"]
+            b = next_cache_low.shape[0]
+            if next_cache_low.shape[1] < head_ch:
+                next_cache_low = torch.cat(
+                    (next_cache_low, next_cache_low.new_zeros(b, head_ch - next_cache_low.shape[1], low, 1)), dim=1
+                )
+            if next_cache_high.shape[1] < head_ch:
+                next_cache_high = torch.cat(
+                    (next_cache_high, next_cache_high.new_zeros(b, head_ch - next_cache_high.shape[1], c.high_bands, 1)),
+                    dim=1,
+                )
+            next_head_cache = torch.cat((next_cache_low, next_cache_high), dim=2)
+        elif next_cache_low is not None:
+            b = next_cache_low.shape[0]
+            pad_hi = next_cache_low.new_zeros(b, next_cache_low.shape[1], c.high_bands, 1)
+            next_head_cache = torch.cat((next_cache_low, pad_hi), dim=2)
+        elif next_cache_high is not None:
+            b = next_cache_high.shape[0]
+            pad_lo = next_cache_high.new_zeros(b, next_cache_high.shape[1], low, 1)
+            next_head_cache = torch.cat((pad_lo, next_cache_high), dim=2)
+        else:
+            next_head_cache = None
         return output, next_head_cache, {"low_spectrum": low_spectrum, "high_gain": high_gain}
 
     @torch.no_grad()
