@@ -11,7 +11,7 @@
 2. **因果时间卷积 `k_t=3`（看 `t-2, t-1, t`，零前视）**
    - 默认配置 `config.yaml`（`V10-B`）：将入口 `encoder` 升为 `Conv2d(6→32, (3, 3))`，将出口 `low_head.local_conv` 与 `high_head` 升为因果 `(3, 3)` 卷积，主干保留 `3` 层窄带原生 `GRU`（`ABC`）。
    - 备选配置 `config_all_kt3.yaml`（`V10-C`）：同时将 `2` 块主干（`AB`）内的 `channel[0]` 也升为因果 `Conv2d(32→160, (1, 3))`，全网卷积均看 `3` 帧。
-   - 支持通过独立字段 `high_head_time_kernel` 仅对 `high_head` 开启因果 `k_t=3`（保持 `low_head` `k_t=1` 不拖糊低频谐波），高带缓存紧凑打包为 `13` 通道。
+   - 支持通过独立字段 `high_encoder_time_kernel` 与 `high_head_time_kernel` 仅对 `4–8 kHz` 入口与出口开启因果 `k_t=3`（保持 `0–4 kHz` 为 `k_t=1`），高频缓存分别紧凑打包为 `3` 与 `13` 通道。
    - 全部因果历史缓存与 `GRU` 状态拼入同一状态张量 `[B, C_state, 160, 1]`，保持单帧图 `2` 入 `2` 出接口不变。
 3. **低复用容量分配与芯片友好默认导出**
    - 令 `dim = hidden_dim = 32` 并移除 `proj` 过渡层，将约 `1.07M` 折叠参数投入宽 `freq`（`160→256→160`）、双点 `GlobalConvMixer(64→128→64)` 与 `LowFreqHarmonicHead(256)`。
@@ -45,7 +45,7 @@ python -m shared_tf_enhancer_v10_trimic_max.export_onnx \
   --config shared_tf_enhancer_v10_trimic_max/config_all_kt3.yaml \
   --out shared_tf_enhancer_v10_trimic_max/artifacts_all_kt3
 
-# 运行全套 23 项单元测试（模型因果、独立高频 k_t=3 流式、双麦复融合、分频段损失与堵孔增强）
+# 运行全套 24 项单元测试（模型因果、分频段入口/出口 k_t=3 流式、双麦复融合、分频段损失与堵孔增强）
 python -m unittest \
   shared_tf_enhancer_v10_trimic_max.test_model \
   shared_tf_enhancer_v10_trimic_max.test_mapping \

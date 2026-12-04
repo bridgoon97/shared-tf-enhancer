@@ -143,6 +143,60 @@ class V10ModelTests(unittest.TestCase):
             yy, _ = m(future, initial)
             torch.testing.assert_close(y[..., :4], yy[..., :4], atol=0, rtol=0)
 
+    def test_split_band_encoder_compact_state_causality_and_streaming(self):
+        for bad in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                Config(encoder_time_kernel=1, high_encoder_time_kernel=bad)
+        c = Config(
+            pattern="ABC", freq_rank=192, channel_hidden=128, use_time_proj=False,
+            global_after_blocks=(1,), global_proj_dim=16, global_dim=96, global_hidden=192,
+            low_head_freq_rank=192, low_head_kernel=5,
+            encoder_time_kernel=1, high_encoder_time_kernel=3,
+            channel_time_kernel=1, head_time_kernel=1, high_head_time_kernel=3,
+        )
+        m = SharedTFEnhancerV10TriMicMax(c).eval()
+        layout = m.state_layout()
+        # 高频入口缓存 (3-1)*6=12 通道按 160/32=5 倍紧凑打包为 ceil(12/5)=3 通道
+        self.assertEqual(layout, {"gru": 96, "encoder": 3, "channel": 0, "head": 13})
+        self.assertEqual(m.total_state_channels(), 112)
+        self.assertTrue(m.split_encoder)
+        self.assertIsNotNone(m.high_encoder)
+
+        torch.manual_seed(31)
+        x = torch.randn(1, 3, 2, 256, 12)
+        initial = m.initial_state(1)
+        with torch.no_grad():
+            # 1. 入口分频隔离：扰动 t=0 低频不得改变 t=1 低频编码，扰动 t=0 高频必须改变 t=1 高频编码
+            _, enc_cache0, _, _ = m.split_state_sections(initial)
+            erb_a = m.erb.encode(x.reshape(1, 6, 256, 12))
+            erb_b = erb_a.clone()
+            erb_b[:, :, :128, 0] += 5.0
+            erb_c = erb_a.clone()
+            erb_c[:, :, 128:, 0] += 5.0
+            za, _ = m.encode_features(erb_a, enc_cache0, single_frame=False)
+            zb, _ = m.encode_features(erb_b, enc_cache0, single_frame=False)
+            zc, _ = m.encode_features(erb_c, enc_cache0, single_frame=False)
+            torch.testing.assert_close(za[:, :, :128, 1:], zb[:, :, :128, 1:], atol=0, rtol=0)
+            self.assertGreater((za[:, :, 128:, 1] - zc[:, :, 128:, 1]).abs().max().item(), 1e-4)
+
+            # 2. 整段前向与单帧折叠导出严格等价
+            y, final_state = m(x, initial)
+            fe = FrameExport(fold_bn(m, fold_scale=True).eval(), use_freq_gemm=True).eval()
+            st = initial.clone()
+            outs = []
+            for t in range(x.shape[-1]):
+                yt, st = fe(x[..., t : t + 1].reshape(1, 6, 256, 1), st)
+                outs.append(yt)
+            y_stream = torch.cat(outs, dim=-1)
+            self.assertLess((y - y_stream).abs().max().item(), 1e-5)
+            self.assertLess((final_state - st).abs().max().item(), 1e-5)
+
+            # 3. 严格因果性
+            future = x.clone()
+            future[..., 5:] = torch.randn_like(future[..., 5:]) * 10
+            yy, _ = m(future, initial)
+            torch.testing.assert_close(y[..., :5], yy[..., :5], atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

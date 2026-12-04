@@ -44,6 +44,7 @@ class Config:
     low_head_freq_rank: int = 256
     low_head_kernel: int = 3
     encoder_time_kernel: int = 3   # 因果时间核：1 或 3（看 t-2, t-1, t）
+    high_encoder_time_kernel: int | None = None  # None 时与 encoder 共享全带；与 encoder_time_kernel 不同时按 4 kHz 拆分为独立低/高频入口
     channel_time_kernel: int = 1   # 块内 channel[0] 因果时间核：1 或 3
     head_time_kernel: int = 3      # low_head.local_conv 因果时间核（也作 high_head 默认值）：1 或 3
     high_head_time_kernel: int | None = None  # None 时沿用 head_time_kernel；可独立为 high_head 设为 3
@@ -102,6 +103,9 @@ class Config:
             kt = getattr(self, kt_name)
             if type(kt) is not int or kt < 1:
                 raise ValueError(f"{kt_name} 必须是正整数")
+        if self.high_encoder_time_kernel is not None:
+            if type(self.high_encoder_time_kernel) is not int or self.high_encoder_time_kernel < 1:
+                raise ValueError("high_encoder_time_kernel 必须是正整数或 None")
         if self.high_head_time_kernel is not None:
             if type(self.high_head_time_kernel) is not int or self.high_head_time_kernel < 1:
                 raise ValueError("high_head_time_kernel 必须是正整数或 None")
@@ -350,7 +354,16 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
         self.config = config or Config()
         c = self.config
         self.erb = ERBTransform(output_freqs=c.num_freqs, low_bins=c.low_bins)
+        self.high_encoder_kt = (
+            c.high_encoder_time_kernel if c.high_encoder_time_kernel is not None else c.encoder_time_kernel
+        )
+        self.split_encoder = self.high_encoder_kt != c.encoder_time_kernel
         self.encoder = nn.Conv2d(2 * c.num_mics, c.dim, (3, c.encoder_time_kernel), padding=(1, 0))
+        self.high_encoder = (
+            nn.Conv2d(2 * c.num_mics, c.dim, (3, self.high_encoder_kt), padding=(1, 0))
+            if self.split_encoder
+            else None
+        )
         self.blocks = nn.ModuleDict({k: Block(c) for k in dict.fromkeys(c.pattern)})
         self.global_mixers = nn.ModuleDict({str(i): GlobalConvMixer(c) for i in c.global_after_blocks})
         self.low_head = LowFreqHarmonicHead(c)
@@ -368,6 +381,15 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             else:
                 self.high_head.bias.fill_(c.initial_gain)
 
+    def _use_compact_high_enc_cache(self) -> bool:
+        c = self.config
+        return (
+            self.split_encoder
+            and c.encoder_time_kernel == 1
+            and self.high_encoder_kt > 1
+            and (c.num_freqs % c.high_bands == 0)
+        )
+
     def _use_compact_high_cache(self) -> bool:
         c = self.config
         return c.head_time_kernel == 1 and self.high_head_kt > 1 and (c.num_freqs % c.high_bands == 0)
@@ -376,6 +398,11 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
         """返回单一状态张量中各逻辑段的通道数。"""
         c = self.config
         depth = len(c.pattern)
+        if self._use_compact_high_enc_cache():
+            need_enc = (self.high_encoder_kt - 1) * (2 * c.num_mics)
+            enc_ch = math.ceil(need_enc * c.high_bands / c.num_freqs)
+        else:
+            enc_ch = (max(c.encoder_time_kernel, self.high_encoder_kt) - 1) * (2 * c.num_mics)
         if self._use_compact_high_cache():
             need_ch = (self.high_head_kt - 1) * c.dim
             head_ch = math.ceil(need_ch * c.high_bands / c.num_freqs)
@@ -383,7 +410,7 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             head_ch = (max(c.head_time_kernel, self.high_head_kt) - 1) * c.dim
         return {
             "gru": depth * c.hidden_dim,
-            "encoder": (c.encoder_time_kernel - 1) * (2 * c.num_mics),
+            "encoder": enc_ch,
             "channel": depth * (c.channel_time_kernel - 1) * c.dim,
             "head": head_ch,
         }
@@ -407,6 +434,64 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
             mapping.get("channel"),
             mapping.get("head"),
         )
+
+    def encode_features(self, erb_x: Tensor, enc_cache: Tensor | None = None, single_frame: bool = False):
+        c = self.config
+        concat_fn = _causal_concat_frame if single_frame else _causal_concat_and_next_cache
+        if not self.split_encoder:
+            enc_in, next_enc_cache = concat_fn(erb_x, enc_cache, c.encoder_time_kernel)
+            return self.encoder(enc_in), next_enc_cache
+
+        low = c.low_bins
+        in_ch = 2 * c.num_mics
+        low_ch = (c.encoder_time_kernel - 1) * in_ch
+        high_ch = (self.high_encoder_kt - 1) * in_ch
+        compact = self._use_compact_high_enc_cache()
+        if enc_cache is None:
+            cache_low, cache_high = None, None
+        elif compact:
+            b = enc_cache.shape[0]
+            ratio = c.num_freqs // c.high_bands
+            cache_low = None
+            cache_high = enc_cache.reshape(b, enc_cache.shape[1] * ratio, c.high_bands, 1)[:, :high_ch, :, :]
+        else:
+            cache_low = enc_cache[:, :low_ch, :low, :] if low_ch > 0 else None
+            cache_high = enc_cache[:, :high_ch, low:, :] if high_ch > 0 else None
+
+        in_low, next_low = concat_fn(erb_x[:, :, :low, :], cache_low, c.encoder_time_kernel)
+        in_high, next_high = concat_fn(erb_x[:, :, low:, :], cache_high, self.high_encoder_kt)
+        z = torch.cat((self.encoder(in_low), self.high_encoder(in_high)), dim=2)
+
+        if compact:
+            b = next_high.shape[0]
+            ratio = c.num_freqs // c.high_bands
+            packed_ch = self.state_layout()["encoder"]
+            pad_ch = packed_ch * ratio - high_ch
+            if pad_ch > 0:
+                pad = next_high.new_zeros(b, pad_ch, c.high_bands, 1)
+                packed = torch.cat((next_high, pad), dim=1)
+            else:
+                packed = next_high
+            next_enc_cache = packed.reshape(b, packed_ch, c.num_freqs, 1)
+        elif next_low is not None and next_high is not None:
+            enc_ch = self.state_layout()["encoder"]
+            b = next_low.shape[0]
+            if next_low.shape[1] < enc_ch:
+                next_low = torch.cat((next_low, next_low.new_zeros(b, enc_ch - next_low.shape[1], low, 1)), dim=1)
+            if next_high.shape[1] < enc_ch:
+                next_high = torch.cat(
+                    (next_high, next_high.new_zeros(b, enc_ch - next_high.shape[1], c.high_bands, 1)), dim=1
+                )
+            next_enc_cache = torch.cat((next_low, next_high), dim=2)
+        elif next_low is not None:
+            b = next_low.shape[0]
+            next_enc_cache = torch.cat((next_low, next_low.new_zeros(b, next_low.shape[1], c.high_bands, 1)), dim=2)
+        elif next_high is not None:
+            b = next_high.shape[0]
+            next_enc_cache = torch.cat((next_high.new_zeros(b, next_high.shape[1], low, 1), next_high), dim=2)
+        else:
+            next_enc_cache = None
+        return z, next_enc_cache
 
     def expand_high_gain(self, band_gain: Tensor) -> Tensor:
         if band_gain.shape[-1] == 1:
@@ -543,8 +628,7 @@ class SharedTFEnhancerV10TriMicMax(nn.Module):
 
         gru_state, enc_cache, ch_cache_all, head_cache = self.split_state_sections(state)
         erb_x = self.erb.encode(x.reshape(b, 2 * c.num_mics, 256, t))
-        enc_in, next_enc_cache = _causal_concat_and_next_cache(erb_x, enc_cache, c.encoder_time_kernel)
-        z = self.encoder(enc_in)
+        z, next_enc_cache = self.encode_features(erb_x, enc_cache, single_frame=False)
 
         gru_parts = torch.split(gru_state, c.hidden_dim, dim=1)
         if ch_cache_all is not None:
@@ -603,8 +687,7 @@ class FrameExport(nn.Module):
 
         gru_state, enc_cache, ch_cache_all, head_cache = m.split_state_sections(state)
         erb_x = m.erb.encode(x)
-        enc_in, next_enc_cache = _causal_concat_frame(erb_x, enc_cache, c.encoder_time_kernel)
-        z = m.encoder(enc_in)
+        z, next_enc_cache = m.encode_features(erb_x, enc_cache, single_frame=True)
 
         depth = len(c.pattern)
         h_list = gru_state.reshape(depth, c.hidden_dim, c.num_freqs).transpose(1, 2).split(1, dim=0)
