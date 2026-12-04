@@ -280,6 +280,31 @@ class V10ModelTests(unittest.TestCase):
         self.assertIsNotNone(m.low_head.out.weight.grad)
         self.assertTrue(torch.isfinite(m.low_head.out.weight.grad).all())
 
+    def test_config_s4_split_df3_yaml_and_hboost_preset(self):
+        from pathlib import Path
+        from .losses import tri_mic_split_band_hboost_loss_config
+        from .model import load_config
+
+        cfg_path = Path(__file__).with_name("config_s4_split_df3.yaml")
+        c = load_config(cfg_path)
+        m = SharedTFEnhancerV10TriMicMax(c).eval()
+        self.assertEqual(sum(p.numel() for p in m.parameters()), 831_298)
+        self.assertEqual(sum(p.numel() for p in fold_bn(m).parameters()), 821_346)
+        self.assertEqual(m.total_state_channels(), 120)
+        self.assertEqual(m.state_layout(), {"gru": 96, "encoder": 3, "channel": 0, "head": 13, "low_df": 8})
+
+        lc = tri_mic_split_band_hboost_loss_config()
+        self.assertTrue(lc.snr_gate_enabled and lc.snr_gate_active_only)
+        self.assertEqual(lc.high_band_weight, 2.0)
+        self.assertEqual(lc.high_under_est_weight, 1.4)
+        self.assertEqual(lc.high_under_est_start_bin, 128)
+        self.assertEqual(lc.low_complex_weight, 0.35)
+        self.assertEqual(lc.mid_complex_weight, 0.08)
+        self.assertEqual(lc.if_weight, 0.15)
+        self.assertEqual(lc.gd_weight, 0.03)
+        self.assertEqual(lc.stft_consistency_weight, 0.0)
+        self.assertEqual(lc.cmvn_mel_weight, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

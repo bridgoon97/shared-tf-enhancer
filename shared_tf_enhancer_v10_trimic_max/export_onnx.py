@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import asdict
 import argparse
+import inspect
 import json
 import math
 from pathlib import Path
@@ -184,16 +185,15 @@ def export(config, out_dir, checkpoint=None, opt_graph=True, filename="stage2_v1
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / filename
     x = torch.randn(1, 2 * config.num_mics, 256, 1)
-    torch.onnx.export(
-        deployed,
-        (x, model.initial_state()),
-        str(path),
+    export_kwargs = dict(
         input_names=["spec_frame", "state"],
         output_names=["enh_frame", "state_next"],
         opset_version=17,
-        dynamo=False,
         do_constant_folding=True,
     )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    torch.onnx.export(deployed, (x, model.initial_state()), str(path), **export_kwargs)
     graph = onnx.load(path)
     stripped_y = strip_unused_gru_y_outputs(graph)
     if stripped_y:

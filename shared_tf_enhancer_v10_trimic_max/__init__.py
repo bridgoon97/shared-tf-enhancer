@@ -6,6 +6,7 @@ from .losses import (
     MappingSpectralLoss,
     spec_to_waveform,
     tri_mic_s1b_loss_config,
+    tri_mic_split_band_hboost_loss_config,
     tri_mic_split_band_loss_config,
     tri_mic_stage1_loss_config,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "MappingSpectralLoss",
     "spec_to_waveform",
     "tri_mic_s1b_loss_config",
+    "tri_mic_split_band_hboost_loss_config",
     "tri_mic_split_band_loss_config",
     "tri_mic_stage1_loss_config",
     "BlockageAugmentConfig",

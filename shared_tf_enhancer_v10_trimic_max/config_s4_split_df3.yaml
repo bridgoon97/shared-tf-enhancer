@@ -1,0 +1,41 @@
+# V10 TriMic 甜点定型配置（C2-split-df3）：1.477 MB 内存 + 8.67 ms (64 MHz)
+# S4 主干 + 分频入口（0-4k k_t=1 / 4-8k k_t=3）+ 高频头 k_t=3 + 0-4k 双麦 [FF, FB] 3 帧复数 Deep Filter 加 Mapping 残差。
+num_mics: 3
+reference_mic: 0
+high_fusion_mode: dual_complex
+high_mic_indices: [0, 1]
+num_freqs: 160
+low_bins: 128
+high_bands: 32
+initial_gain: 0.3
+dim: 32
+hidden_dim: 32
+freq_rank: 192
+channel_hidden: 128
+pattern: ABC
+use_time_proj: false
+global_after_blocks: [1]
+global_proj_dim: 16
+global_dim: 96
+global_hidden: 192
+low_head_freq_rank: 192
+low_head_kernel: 5
+low_df_order: 3
+low_df_mic_indices: [0, 1]
+encoder_time_kernel: 1
+high_encoder_time_kernel: 3
+channel_time_kernel: 1
+head_time_kernel: 1
+high_head_time_kernel: 3
+residual_scale: 0.5
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+max_flops_per_second: 6000000000
+max_memory_bytes: 1850000
+instruction_task_reserve_bytes: 319028
+weight_bytes_per_element: 1
+dequant_bytes_per_output_channel: 8
+bias_bytes_per_element: 4
+state_storage: dsp_owned
+other_runtime_reserve_bytes: 0

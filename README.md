@@ -38,6 +38,7 @@
 - `V10-CapProbe-S1b_S4高频因果卷积微探针.md`
 - `V10-CapProbe-S1c_中频谐波归因与分频入口微探针.md`
 - `V10-CapProbe-S1d_高频加权与低频3帧DeepFilter微探针.md`
+- `V10-TriMic-DF3-S1_70k从零主训.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
@@ -67,7 +68,7 @@ python -m unittest \
   shared_tf_enhancer_v9_trimic.test_losses \
   shared_tf_enhancer_v9_trimic.test_augment -v
 
-# 验证 V10 TriMic Max（25 项单测）
+# 验证 V10 TriMic Max（26 项单测）
 python -m unittest \
   shared_tf_enhancer_v10_trimic_max.test_model \
   shared_tf_enhancer_v10_trimic_max.test_mapping \

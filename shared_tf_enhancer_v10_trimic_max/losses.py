@@ -404,6 +404,17 @@ def tri_mic_split_band_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
     )
 
 
+def tri_mic_split_band_hboost_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
+    """分频段双目标高频加权预设（S1d/DF3 70k 定型）：仅在 >=4 kHz 提高幅度权重（2.0）与活跃区欠估惩罚（1.4）。"""
+    from dataclasses import replace
+    return replace(
+        tri_mic_split_band_loss_config(scale_floor=scale_floor, pure_noise_scale=pure_noise_scale),
+        high_band_weight=2.0,
+        high_under_est_weight=1.4,
+        high_under_est_start_bin=128,
+    )
+
+
 def tri_mic_stage1_loss_config(scale_floor=0.0092, pure_noise_scale=0.1112):
     """兼容旧入口，直接返回修复后的 S1B 极简三路损失配置。"""
     return tri_mic_s1b_loss_config(scale_floor=scale_floor, pure_noise_scale=pure_noise_scale)
