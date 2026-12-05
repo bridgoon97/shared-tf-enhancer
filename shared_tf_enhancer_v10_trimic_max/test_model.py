@@ -305,6 +305,19 @@ class V10ModelTests(unittest.TestCase):
         self.assertEqual(lc.stft_consistency_weight, 0.0)
         self.assertEqual(lc.cmvn_mel_weight, 0.0)
 
+    def test_config_s4_split_map_yaml(self):
+        from pathlib import Path
+        from .model import load_config
+
+        cfg_path = Path(__file__).with_name("config_s4_split_map.yaml")
+        c = load_config(cfg_path)
+        self.assertEqual(c.low_df_order, 0)
+        m = SharedTFEnhancerV10TriMicMax(c).eval()
+        self.assertEqual(sum(p.numel() for p in m.parameters()), 830_134)
+        self.assertEqual(sum(p.numel() for p in fold_bn(m).parameters()), 820_182)
+        self.assertEqual(m.total_state_channels(), 112)
+        self.assertEqual(m.state_layout(), {"gru": 96, "encoder": 3, "channel": 0, "head": 13})
+
 
 if __name__ == "__main__":
     unittest.main()

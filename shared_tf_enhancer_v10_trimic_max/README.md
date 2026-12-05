@@ -46,12 +46,17 @@ python -m shared_tf_enhancer_v10_trimic_max.export_onnx \
   --config shared_tf_enhancer_v10_trimic_max/config_all_kt3.yaml \
   --out shared_tf_enhancer_v10_trimic_max/artifacts_all_kt3
 
+# 导出 S4 分频入口纯 Mapping 甜点版（8.30 ms / 1.444 MB）
+python -m shared_tf_enhancer_v10_trimic_max.export_onnx \
+  --config shared_tf_enhancer_v10_trimic_max/config_s4_split_map.yaml \
+  --out shared_tf_enhancer_v10_trimic_max/artifacts_s4_split_map
+
 # 导出 S4 分频段 DF-3 甜点定型版（8.67 ms / 1.477 MB）
 python -m shared_tf_enhancer_v10_trimic_max.export_onnx \
   --config shared_tf_enhancer_v10_trimic_max/config_s4_split_df3.yaml \
   --out shared_tf_enhancer_v10_trimic_max/artifacts_s4_split_df3
 
-# 运行全套 26 项单元测试（模型因果、分频入口/出口 k_t=3、低频 DF-3 流式、YAML/hboost 预设、双麦复融合与堵孔增强）
+# 运行全套 27 项单元测试（模型因果、分频入口/出口 k_t=3、低频 DF-3 流式、YAML/hboost 预设、双麦复融合与堵孔增强）
 python -m unittest \
   shared_tf_enhancer_v10_trimic_max.test_model \
   shared_tf_enhancer_v10_trimic_max.test_mapping \
