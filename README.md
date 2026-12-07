@@ -40,6 +40,8 @@
 - `V10-CapProbe-S1d_高频加权与低频3帧DeepFilter微探针.md`
 - `V10-TriMic-DF3-S1_70k从零主训.md`
 - `V10-TriMic-Map-S1_分频入口纯Mapping70k主训.md`
+- `V10-TriMic-Map-LossFix-15k_去门控对称相位与谐波护估快探针.md`
+- `V10-TriMic-ABCD-20k_四块窄带无全局全量泛化探针.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
