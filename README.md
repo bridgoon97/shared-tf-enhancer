@@ -42,6 +42,8 @@
 - `V10-TriMic-Map-S1_分频入口纯Mapping70k主训.md`
 - `V10-TriMic-Map-LossFix-15k_去门控对称相位与谐波护估快探针.md`
 - `V10-TriMic-ABCD-20k_四块窄带无全局全量泛化探针.md`
+- `V7XL-TriMic-X1-50k_全带三路输入与分频双目标可行性验证.md`
+- `V7XL-TriMic-X2-50k_低频隔离FF输入与分频双目标可行性验证.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
