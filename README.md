@@ -44,6 +44,7 @@
 - `V10-TriMic-ABCD-20k_四块窄带无全局全量泛化探针.md`
 - `V7XL-TriMic-X1-50k_全带三路输入与分频双目标可行性验证.md`
 - `V7XL-TriMic-X2-50k_低频隔离FF输入与分频双目标可行性验证.md`
+- `V7XL-2ch-F1-15k_局部谷底压噪与防颤抖微调.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
