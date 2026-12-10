@@ -84,8 +84,9 @@ high_under_est_weight = 1.0
 
 # 3) 绝对 80 维 Log-Mel 谱包络损失（不做句内去均值，直接对齐 1.5-4 kHz 斜率与共振峰）
 # 复用 80 维三角 Mel 滤波器 (50-7600 Hz)，在活跃语音帧 (相对帧峰 > -45 dB) 计算
-# mel_p = log(fb @ p_pow + 1e-4)，mel_r = log(fb @ r_pow + 1e-4)，纯噪样本贡献精确为 0.0
-abs_log_mel_weight = 0.25
+# 显式固定自然对数：mel_p = torch.log(fb @ p_pow + 1e-4)，mel_r = torch.log(fb @ r_pow + 1e-4)
+# 纯噪样本贡献精确为 0.0。按 G0 量级实测复标定权重为 0.06（自然对数下占 31.7%）
+abs_log_mel_weight = 0.06
 
 # 4) 仅静音帧防伪嘶声（保留 F1 胜出项，不碰活跃语音帧）
 silent_frame_over_est_weight = 1.5
@@ -149,3 +150,4 @@ stft_consistency_weight = 0.0
 
 ## 8. 变更记录
 - 2026-12-10：创建 V7XL-2ch-A1-15k 规格。承接 `Diag-M1` 拆因结论，用去相位收缩加绝对 Log-Mel 损失微调 `n37@50k`，并为 `V7MagERB` 全带 Mapping 定版损失。
+- 2026-12-10（开训前 G0 复标定）：自然对数下 `0.25` 占比 `65.88%` 超出窗口。复标定 `abs_log_mel_weight=0.06`（占 `31.7%`），固定 `torch.log` 底数。
