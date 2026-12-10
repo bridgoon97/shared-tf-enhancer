@@ -48,6 +48,7 @@
 - `V7XL-2ch-F1-15k_局部谷底压噪与防颤抖微调.md`
 - `V7XL-2ch-Diag-M1_金属声根因零训练拆因诊断.md`
 - `V7XL-2ch-A1-15k_谱包络对齐与去相位收缩微调.md`
+- `V7XL-2ch-A2-12k_活跃区谐波过冲削峰与高分辨线性SC微调.md`
 - `V7XL-Diag-ERB1_输入端ERB高频复谱相消核查.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
