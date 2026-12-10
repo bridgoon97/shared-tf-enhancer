@@ -46,6 +46,7 @@
 - `V7XL-TriMic-X1-50k_全带三路输入与分频双目标可行性验证.md`
 - `V7XL-TriMic-X2-50k_低频隔离FF输入与分频双目标可行性验证.md`
 - `V7XL-2ch-F1-15k_局部谷底压噪与防颤抖微调.md`
+- `V7XL-2ch-Diag-M1_金属声根因零训练拆因诊断.md`
 - `V7XL-Diag-ERB1_输入端ERB高频复谱相消核查.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
