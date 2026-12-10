@@ -1,0 +1,28 @@
+# V7MagERB（2ch · 5 kHz crossover · 高频幅度 mapping + 参考单位相位）
+# 0-5 kHz（low_bins=160）复谱 mapping；5-8 kHz（96 bins -> 16 ERB 带）幅度 ERB + 直接预测非负幅值。
+num_mics: 2
+reference_mic: 0
+mag_mic_indices: [0]
+high_output_mode: mag_map
+crossover_hz: 5000
+low_bins: 160
+high_bands: 16
+num_freqs: 176
+initial_gain: 0.05
+dim: 32
+hidden_dim: 32
+freq_rank: 176
+channel_hidden: 192
+pattern: ABCD
+residual_scale: 0.5
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+max_flops_per_second: 6000000000
+max_memory_bytes: 1000000
+instruction_task_reserve_bytes: 319028
+other_runtime_reserve_bytes: 0
+weight_bytes_per_element: 1
+bias_bytes_per_element: 4
+dequant_bytes_per_output_channel: 8
+state_storage: dsp_owned

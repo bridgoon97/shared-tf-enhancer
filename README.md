@@ -13,6 +13,7 @@
 | `shared_tf_enhancer_v5_mask/` | V5 掩码版（ERB144 / U2 ERB152） | — | — | — | — | 频带扩展对照 |
 | `shared_tf_enhancer_v6_linmask/` | V6 线性无界乘性掩码（ABCD 四块） | 286,403 | 0.91 MB | 4.07 G | 223 | 低频线性复数掩码 + 高频 32 带实掩码 |
 | `shared_tf_enhancer_v7_hybridmap/` | V7 混合头（低频复谱 Mapping + 高频 Mask） | 286,403 | 0.90 MB | 4.07 G | 152 | 默认保留原生 `GRU`（`seq_len=1` 不拆开，`--unfold-gru` 可回退旧版）；含 `HarmonicHybridLoss` 与 `HarmonicGANLoss` |
+| `shared_tf_enhancer_v7_magerb/` | **V7MagERB（0–4/5 kHz 复谱 + 高频幅度 ERB + mag_mask/mag_map 双模式，含 V7 XL 配置）** | **286,531** | **0.87 MB** | **4.06 G** | **118–123** | 消除复谱 ERB 窗中心 `(-1)^k` 相消；支持 `crossover_hz` 4000/5000 切换、`--dsp-phase` 与 DSP `alpha-max+beta-min` 幅值模拟 |
 | `shared_tf_enhancer_v8_convglobal/` | V8 方案 B（1.82M 大容量纯 Conv 全带混合 + 低频谐波精修头） | 1,119,107 | 1.82 MB | 5.25 G | 232 | 2 路输入 `[Mic, VPU]`，零 `seq_len>1` GRU，状态 `80.0 KiB` |
 | `shared_tf_enhancer_v9_trimic/` | V9 TriMic（基于 V7 主干，3 路 `[FF, FB, VPU]` + 4–8 kHz 双麦复融合） | 286,886 | 0.91 MB | 4.07 G | 216 | 守住 V7 1.0 MB / 10 ms 算力边界；S1B 极简损失 + 活跃区门控 + 分频段双目标 + 独立 IF + 三档堵孔开关 |
 | `shared_tf_enhancer_v10_trimic_max/` | **V10 TriMic Max（三麦低复用主干 + 因果时间卷积，含 S4 / V10-B / V10-C）** | **1,071,494** | **1.72 MB** | **4.62 G** | **213** | 支持分频段入口/出口因果 `k_t=3`、低频 `low_df_order` 多帧复数 DF 加残差与分频段双目标损失 |
@@ -81,6 +82,12 @@ python -m unittest \
   shared_tf_enhancer_v10_trimic_max.test_mapping \
   shared_tf_enhancer_v10_trimic_max.test_losses \
   shared_tf_enhancer_v10_trimic_max.test_augment -v
+
+# 验证 V7MagERB（29 项单测）
+python -m unittest \
+  shared_tf_enhancer_v7_magerb.test_model \
+  shared_tf_enhancer_v7_magerb.test_mapping \
+  shared_tf_enhancer_v7_magerb.test_losses -v
 
 # 导出 V10 单帧 ONNX 与静态资源审计
 python -m shared_tf_enhancer_v10_trimic_max.export_onnx

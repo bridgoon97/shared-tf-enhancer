@@ -1,0 +1,28 @@
+# V7MagERB（2ch · 高频幅度 mapping + 参考单位相位）
+# 输入与 config.yaml 完全一致；高频头直接预测 32 带非负幅度包络，展开后乘参考麦单位相位。
+num_mics: 2
+reference_mic: 0
+mag_mic_indices: [0]
+high_output_mode: mag_map
+crossover_hz: 4000
+num_freqs: 160
+low_bins: 128
+high_bands: 32
+initial_gain: 0.05
+dim: 32
+hidden_dim: 32
+freq_rank: 160
+channel_hidden: 192
+pattern: ABCD
+residual_scale: 0.5
+sample_rate: 16000
+hop_length: 160
+norm_eps: 0.00001
+max_flops_per_second: 6000000000
+max_memory_bytes: 1000000
+instruction_task_reserve_bytes: 319028
+other_runtime_reserve_bytes: 0
+weight_bytes_per_element: 1
+bias_bytes_per_element: 4
+dequant_bytes_per_output_channel: 8
+state_storage: dsp_owned
