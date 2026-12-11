@@ -51,6 +51,7 @@
 - `V7XL-2ch-A2-12k_活跃区谐波过冲削峰与高分辨线性SC微调.md`
 - `V7XL-Diag-FR1_FB中频耳廓反射频响与SNR核查.md`
 - `V7MagERB-Pre1_battery修复与SBM目标相干频响质检.md`
+- `V7XL-2ch-A3-12k_高分辨窄带非对称过估与谐波去抖微调.md`
 - `V7XL-Diag-ERB1_输入端ERB高频复谱相消核查.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
