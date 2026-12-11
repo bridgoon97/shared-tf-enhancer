@@ -80,7 +80,7 @@ d2_ref  = (tm[:, :128, 2:] - 2.0 * tm[:, :128, 1:-1] + tm[:, :128, :-2]).abs()
 act_t   = (active[:, :128, 2:] & active[:, :128, 1:-1] & active[:, :128, :-2]).to(dtype)
 excess  = F.relu(d2_pred - d2_ref) * act_t
 l_rough = (dist(excess).sum((1, 2)) / act_t.sum((1, 2)).clamp_min(1.0)).mean()
-# 初始权重：roughness_weight=0.25（纯噪样本 act_t 全零，贡献精确为 0.0）
+# 按 G0 实测复标定权重：roughness_weight=0.50（占 8.39%，纯噪样本 act_t 全零，贡献精确为 0.0）
 
 # 3) 预加重高分辨率窄带线性 SC（n_fft=1024/2048，pre_emp=0.97），权重 pre_mr_sc_weight=0.25
 ```
@@ -139,3 +139,4 @@ l_rough = (dist(excess).sum((1, 2)) / act_t.sum((1, 2)).clamp_min(1.0)).mean()
 
 ## 8. 变更记录
 - 2026-12-11：创建 V7XL-2ch-A3-12k 规格。暂缓未清洗 SBM 目标，基于 `A2@6k` 实听改善与低频损伤复盘，升级为 `1024/2048` 高分辨分频单边过估加单边谐波时间粗糙度微调。
+- 2026-12-11（开训前 G0 复标定）：实测 `roughness_weight=0.25` 仅占 `4.38%` 低于 `6%` 下限。复标定为 `0.50`（占 `8.39%`，过估总项 `10.97%`，SC `9.18%`，三类合计 `28.54%`），其余权重不变。
