@@ -56,6 +56,7 @@
 - `V7XL-2ch-A3v2-6k_n37基座去噪感短抛光收口.md`
 - `V7XL-Diag-ERB1_输入端ERB高频复谱相消核查.md`
 - `V7XL-MagERB-F1-15k_高频非语音竖条压制微调.md`
+- `V7XL-MagERB-F1H-9k_高频专属防竖条微调.md`
 
 ## NPU 编译器微基准探针（`npu_probes/`）
 
