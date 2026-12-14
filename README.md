@@ -53,6 +53,7 @@
 - `V7MagERB-Pre1_battery修复与SBM目标相干频响质检.md`
 - `V7XL-2ch-A3-12k_高分辨窄带非对称过估与谐波去抖微调.md`
 - `V7MagERB-2ch-4kMap-A3v2-50k_全频段Mapping与去噪感损失从零主训.md`
+- `V7XL-2ch-A3v2-6k_n37基座去噪感短抛光收口.md`
 - `V7XL-Diag-ERB1_输入端ERB高频复谱相消核查.md`
 - `V7XL-MagERB-F1-15k_高频非语音竖条压制微调.md`
 
