@@ -1,0 +1,31 @@
+# 内网训练器读取的实验清单。每次只选择一个作业，不是调度器提交文件。
+model: config_v7xl_4k_map.yaml
+target: GTCRN
+seed: 42
+world_size: 8
+updates: 60000
+save_at: [5000, 10000, 15000, 20000, 40000, 60000]
+eval_at: [20000, 40000, 60000]
+# 有严格匹配的旧主训时，两份作业统一沿用其日程。否则同时用下面的值。
+fallback:
+  precision: fp32
+  batch_per_gpu: 16
+  accumulation: 1
+  optimizer: AdamW
+  weight_decay: 0.0001
+  grad_clip: 5.0
+  warmup_steps: 2000
+  start_lr: 0.00001
+  peak_lr: 0.0003
+  cosine_end_lr: 0.00001
+jobs:
+  Q60:
+    name: v7xl_gt_q60
+    criterion:
+      _target_: shared_tf_enhancer_v7_magerb.gt60.GT60Loss
+      mode: Q60
+  H60:
+    name: v7xl_gt_h60
+    criterion:
+      _target_: shared_tf_enhancer_v7_magerb.gt60.GT60Loss
+      mode: H60
